@@ -30,7 +30,7 @@ echo "==> Проверочный модуль"
 cat > "$APP/nlui/content/vpntest.sys.mjs" <<'JS'
 // Только для проверки: перебирает варианты VPN и пишет итог в файл
 import { NetLoom } from "chrome://netloom/content/NetLoomService.sys.mjs";
-const { setTimeout } = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
+const { setTimeout, clearTimeout } = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
 const OUT = Services.env.get("NETLOOM_VPN_TEST");
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const log = m => { dump("VPNTEST " + m + "\n"); return IOUtils.writeUTF8(OUT + "/result.txt", m + "\n", { mode: "appendOrCreate" }); };

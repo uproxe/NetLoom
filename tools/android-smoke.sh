@@ -77,6 +77,27 @@ adb shell ls -la /sdcard/Download/ 2>/dev/null | grep -i checksums && echo "фа
 tap menu; sleep 2
 tap "Настройки и VPN"; sleep 8
 tap "Cloudflare WARP"; sleep 2
+# координаты элементов страницы от движка бывают сдвинуты на строку — проверяем, какой пункт выбран,
+# и при промахе нажимаем на строку выше
+adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 && adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
+python3 - <<'PY' | { read -r x y && [ -n "$x" ] && adb shell input tap "$x" "$y" && echo "повторное нажатие: $x $y"; } || true
+import re, sys, xml.etree.ElementTree as ET
+nodes = list(ET.parse("/tmp/ui.xml").iter("node"))
+def box(n): return list(map(int, re.findall(r"\d+", n.get("bounds"))))
+lab = {k: next((n for n in nodes if (n.get("text") or "").startswith(k)), None) for k in ("Cloudflare WARP", "Обход блокировок")}
+radios = [n for n in nodes if n.get("checkable") == "true" and "Radio" in (n.get("class") or "")]
+for n in radios: print("радио", n.get("bounds"), n.get("checked"), file=sys.stderr)
+for k, n in lab.items(): print("пункт", k, n.get("bounds") if n is not None else None, file=sys.stderr)
+w, d = lab["Cloudflare WARP"], lab["Обход блокировок"]
+checked = [n for n in radios if n.get("checked") == "true"]
+if w is not None and d is not None and checked:
+    wy, dy = (box(w)[1] + box(w)[3]) // 2, (box(d)[1] + box(d)[3]) // 2
+    cy = (box(checked[0])[1] + box(checked[0])[3]) // 2
+    if abs(cy - dy) < abs(cy - wy):
+        x = (box(w)[0] + box(w)[2]) // 2
+        print(x, wy - (dy - wy))
+PY
+sleep 2
 shot 13-warp-selected
 adb shell input keyevent KEYCODE_BACK; sleep 2
 tap vpn; sleep 45
