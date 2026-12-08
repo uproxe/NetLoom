@@ -4,6 +4,7 @@ const assert = require('assert');
 const F = require('../ui/nlui/content/lib/filters.js');
 const L = require('../ui/nlui/content/lib/links.js');
 const W = require('../ui/nlui/content/lib/warp.js');
+const B = require('../ui/nlui/content/lib/backup.js');
 
 let passed = 0;
 function test(name, fn) {
@@ -380,6 +381,51 @@ test('WARP: способы, порядок и проверка ответа Clou
   assert.ok(W.BUILTIN['builtin:warp'] && W.BUILTIN['builtin:dpi']);
 });
 
+// ───────── перенос NetLoom одним файлом ─────────
+test('Перенос: настройки объединяются без повторов', function () {
+  const cur = { vpn: true, warp: { masque: 1 }, adblock: true, ruDirect: true, activeServerId: null, allowlist: ['a.ru'],
+    rules: [{ host: 'x.com', mode: 'direct' }],
+    subs: [{ id: 'sub1', url: 'https://sub.example/1', name: 'Моя' }],
+    servers: [{ id: 's1', link: 'vless://a', name: 'A' }, { id: 'p1', link: 'vless://p1', sub: 'sub1' }] };
+  const inc = { vpn: false, adblock: false, ruDirect: false, allowlist: ['a.ru', 'b.ru'],
+    rules: [{ host: 'x.com', mode: 'vpn' }, { host: 'y.com', mode: 'vpn' }],
+    subs: [{ id: 'subA', url: 'https://sub.example/1', name: 'Та же' }, { id: 'subB', url: 'https://sub.example/2', name: 'Новая' }],
+    servers: [{ id: 's1', link: 'vless://b', name: 'B' }, { id: 'old', link: 'vless://a', name: 'A2' },
+      { id: 'q1', link: 'vless://q1', sub: 'subA' }, { id: 'q2', link: 'vless://q2', sub: 'subB' }],
+    activeServerId: 's1' };
+  const r = B.mergeSettings(cur, inc);
+  assert.deepStrictEqual(r.added, { servers: 1, subs: 1, rules: 2 });
+  assert.strictEqual(r.settings.servers.length, 4);
+  const b = r.settings.servers.find(function (s) { return s.link === 'vless://b'; });
+  assert.notStrictEqual(b.id, 's1');                  // свой id заняли — новый
+  assert.ok(!r.settings.servers.some(function (s) { return s.link === 'vless://q1'; })); // подписка уже есть
+  assert.strictEqual(r.settings.activeServerId, b.id); // выбран тот же сервер, что был в файле
+  assert.strictEqual(r.settings.rules.find(function (x) { return x.host === 'x.com'; }).mode, 'vpn');
+  assert.deepStrictEqual(r.settings.allowlist, ['a.ru', 'b.ru']);
+  assert.strictEqual(r.settings.adblock, false);
+  assert.strictEqual(r.settings.vpn, true);           // включённость VPN не переносится
+  assert.strictEqual(cur.servers.length, 2);          // исходные настройки не меняются
+  // повторный перенос ничего не добавляет
+  assert.deepStrictEqual(B.mergeSettings(r.settings, inc).added, { servers: 0, subs: 0, rules: 0 });
+});
+test('Перенос: выбранный сервер не меняется, встроенный — переносится', function () {
+  assert.strictEqual(B.mergeSettings({ activeServerId: 'mine', servers: [{ id: 'mine', link: 'x' }] }, { activeServerId: 'builtin:warp' }).settings.activeServerId, 'mine');
+  assert.strictEqual(B.mergeSettings({}, { activeServerId: 'builtin:dpi' }).settings.activeServerId, 'builtin:dpi');
+  assert.strictEqual(B.mergeSettings({}, { activeServerId: 'gone' }).settings.activeServerId, undefined);
+});
+test('Перенос: без VPN-включателя и учётной записи WARP, закладки списком', function () {
+  const e = B.exportSettings({ vpn: true, warp: { wg: 1 }, servers: [], adblock: true });
+  assert.deepStrictEqual(e, { servers: [], adblock: true });
+  const flat = B.flattenBookmarks([{ root: 'toolbar', children: [{ title: 'A', url: 'https://a/' },
+    { title: 'Папка', children: [{ title: 'B', url: 'https://b/' }, { title: 'A ещё раз', url: 'https://a/' }] }] }]);
+  assert.deepStrictEqual(flat, [{ url: 'https://a/', title: 'A' }, { url: 'https://b/', title: 'B' }]);
+  assert.strictEqual(B.fileName(new Date(2026, 0, 5)), 'NetLoom-перенос-2026-01-05.netloom');
+  assert.strictEqual(B.platformName('macosx'), 'macOS');
+  assert.deepStrictEqual(B.summary({ bookmarks: [{ root: 'menu', children: [{ url: 'u' }, { children: [{ url: 'v' }] }] }], history: [1, 2],
+    netloom: { servers: [{ id: 1 }, { id: 2, sub: 's' }], subs: [{}], rules: [] } }),
+  { bookmarks: 2, history: 2, logins: 0, servers: 1, subs: 1, rules: 0, settings: true });
+});
+
 // подключение WARP с подменённой сетью: первый способ не работает, второй работает
 async function asyncTests() {
   async function atest(name, fn) {
@@ -424,6 +470,27 @@ async function asyncTests() {
     const e = env({ http: async function () { return { status: 429, body: '{}' }; } });
     await assert.rejects(W.connect(e), /Cloudflare временно не регистрирует/);
     assert.ok(!e.calls.some(function (c) { return c.startsWith('start'); }));
+  });
+
+  await atest('Перенос: файл шифруется паролем и читается обратно', async function () {
+    const data = { bookmarks: [{ root: 'toolbar', children: [{ title: 'Хабр', url: 'https://habr.com/' }] }],
+      logins: [{ origin: 'https://example.com', username: 'u', password: 'очень-секретный-пароль' }], netloom: { rules: [] } };
+    const text = await B.seal(data, 'пароль-123', { app: 'NetLoom 1.1.0', platform: 'linux' });
+    assert.ok(text.indexOf('очень-секретный-пароль') < 0 && text.indexOf('habr') < 0);
+    const env = B.peek(text);
+    assert.strictEqual(env.from.platform, 'linux');
+    assert.strictEqual(env.kdf.iterations, B.ITERATIONS);
+    const back = await B.unseal(text, 'пароль-123');
+    assert.deepStrictEqual(back.logins, data.logins);
+    assert.strictEqual(back.bookmarks[0].children[0].title, 'Хабр');
+    await assert.rejects(B.unseal(text, 'пароль-124'), /Неверный пароль/);
+    // подмена открытой шапки (например, даты) не проходит проверку
+    const forged = JSON.parse(text);
+    forged.from.platform = 'android';
+    await assert.rejects(B.unseal(JSON.stringify(forged), 'пароль-123'), /Неверный пароль или файл повреждён/);
+    await assert.rejects(B.seal(data, 'короткий'.slice(0, 7)), /не короче 8/);
+    assert.throws(function () { B.peek('{"format":"другое"}'); }, /не файл переноса/);
+    assert.throws(function () { B.peek(JSON.stringify(Object.assign(env, { version: 99 }))); }, /более новой версией/);
   });
 }
 

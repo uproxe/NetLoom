@@ -660,6 +660,62 @@ async function getState() {
   };
 }
 
+// ───────── перенос NetLoom одним файлом (формат общий с компьютером, см. lib/backup.js) ─────────
+const SEARCHES = ['google', 'yandex', 'duckduckgo'];
+
+async function backupCounts() {
+  const b = await nativeCall('bookmarksget', {}, 5000);
+  return { bookmarks: (b.bookmarks || []).length, servers: settings.servers.filter(function (s) { return !s.sub; }).length, subs: settings.subs.length };
+}
+
+/** Что положить в файл: закладки (на телефоне они без папок) и настройки NetLoom */
+async function backupData(m) {
+  const what = m.what || {};
+  const out = {};
+  if (what.bookmarks) {
+    const b = await nativeCall('bookmarksget', {}, 5000);
+    const list = (b.bookmarks || []).filter(function (x) { return x && x.u; }).map(function (x) { return { title: x.t || x.u, url: x.u }; });
+    // на компьютере закладки с телефона окажутся в папке «С телефона» на панели закладок
+    if (list.length) out.bookmarks = [{ root: 'toolbar', children: [{ title: 'С телефона', children: list }] }];
+  }
+  if (what.settings) {
+    out.netloom = NCBackup.exportSettings(settings);
+    let app = {};
+    try { app = (await nativeCall('appget', {}, 3000)).settings || {}; } catch (e) { /* без настроек приложения */ }
+    out.prefs = { search: app.search || '', rfp: !!app.rfp, clearCookies: !!app.clearOnExit };
+  }
+  return out;
+}
+
+/** Перенести из файла: закладки добавляются к своим, серверы и правила — без повторов */
+async function backupImport(m) {
+  const p = m.payload || {};
+  const what = m.what || {};
+  const res = { bookmarks: 0, added: null, settings: false };
+  if (what.bookmarks && p.bookmarks) {
+    const list = NCBackup.flattenBookmarks((p.bookmarks || []).map(function (r) { return { children: r.children || [] }; }));
+    const r = await nativeCall('bookmarksadd', { bookmarks: list.map(function (b) { return { u: b.url, t: b.title }; }) }, 10000);
+    res.bookmarks = r.added || 0;
+  }
+  if (what.settings && (p.netloom || p.prefs)) {
+    if (p.netloom) {
+      const merged = NCBackup.mergeSettings(settings, p.netloom);
+      settings = Object.assign({}, DEFAULTS, merged.settings, { vpn: settings.vpn, warp: settings.warp });
+      await saveSettings();
+      state.cosmeticCache.clear();
+      await registerGenericCSS();
+      res.added = merged.added;
+    }
+    const pr = p.prefs || {};
+    if (SEARCHES.indexOf(pr.search) >= 0) await nativeCall('appset', { key: 'search', value: pr.search }, 5000);
+    if (typeof pr.rfp === 'boolean') await nativeCall('appset', { key: 'rfp', value: pr.rfp }, 5000);
+    if (typeof pr.clearCookies === 'boolean') await nativeCall('appset', { key: 'clearOnExit', value: pr.clearCookies }, 5000);
+    res.settings = true;
+    pushState();
+  }
+  return res;
+}
+
 const handlers = {
   getState: getState,
   async setAdblock(m) {
@@ -722,6 +778,10 @@ const handlers = {
   },
   updateLists() { return updateLists(true); },
   async appSet(m) { await nativeCall('appset', { key: m.key, value: m.value }, 5000); return true; },
+  backupCounts: backupCounts,
+  backupData: backupData,
+  async backupSave(m) { return nativeCall('savefile', { name: m.name, text: m.text }, 30000); },
+  backupImport: backupImport,
   async appAction(m) { await nativeCall('action', { name: m.name }, 10000); return true; }
 };
 

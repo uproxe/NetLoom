@@ -22,7 +22,7 @@
     "alarms"
   ],
   "background": {
-    "scripts": ["lib/filters.js", "lib/links.js", "lib/warp.js", "main.js"],
+    "scripts": ["lib/filters.js", "lib/links.js", "lib/warp.js", "lib/backup.js", "main.js"],
     "persistent": true
   },
   "web_accessible_resources": ["pages/blocked.html", "pages/blocked.js", "pages/page.css"],

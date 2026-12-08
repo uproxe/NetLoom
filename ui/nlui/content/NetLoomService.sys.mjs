@@ -179,9 +179,11 @@ Services.scriptloader.loadSubScript("chrome://netloom/content/lib/filters.js", l
 Services.scriptloader.loadSubScript("chrome://netloom/content/lib/links.js", lib);
 lib.crypto = globalThis.crypto;
 Services.scriptloader.loadSubScript("chrome://netloom/content/lib/warp.js", lib);
+Services.scriptloader.loadSubScript("chrome://netloom/content/lib/backup.js", lib);
 const NCFilters = lib.NCFilters || globalThis.NCFilters;
 const NCLinks = lib.NCLinks || globalThis.NCLinks;
 const NCWarp = lib.NCWarp || globalThis.NCWarp;
+const NCBackup = lib.NCBackup || globalThis.NCBackup;
 const WARP_API_HOST = "api.cloudflareclient.com";
 
 const CP = Ci.nsIContentPolicy;
@@ -694,6 +696,23 @@ export const NetLoom = {
   },
   get warpTerms() {
     return NCWarp.TERMS;
+  },
+
+  /** Настройки NetLoom для файла переноса (без того, что не переносится: состояние VPN, учётная запись WARP) */
+  exportSettings() {
+    return NCBackup.exportSettings(this.settings);
+  },
+
+  /** Настройки из файла переноса: серверы, подписки и правила добавляются, переключатели — из файла */
+  async importSettings(incoming) {
+    const { settings, added } = NCBackup.mergeSettings(this.settings, incoming);
+    this.settings = Object.assign({}, DEFAULTS, settings, { vpn: this.settings.vpn, warp: this.settings.warp });
+    this.save();
+    // блокировка рекламы и исключения из неё применяются сразу
+    this.cosmeticCache?.clear?.();
+    await this.applyStylesheet();
+    this.notify();
+    return added;
   },
 
   /** Новая регистрация WARP при следующем подключении */

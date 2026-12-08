@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.mozilla.geckoview.ContentBlocking;
 import org.mozilla.geckoview.GeckoResult;
@@ -284,6 +285,22 @@ final class Engine implements WebExtension.MessageDelegate, WebExtension.PortDel
           }
           return r;
         }
+      case "bookmarksget":
+        r.put("bookmarks", bookmarks());
+        return r;
+      case "bookmarksadd":
+        r.put("added", addBookmarks(m.getJSONArray("bookmarks")));
+        return r;
+      case "savefile":
+        {
+          final Downloads.Item it =
+              Downloads.get(context)
+                  .save(m.getString("name"), m.optString("mime", "application/octet-stream"),
+                      m.getString("text").getBytes(StandardCharsets.UTF_8));
+          r.put("name", it.name);
+          r.put("path", it.path == null ? "" : it.path);
+          return r;
+        }
       case "action":
         {
           final String name = m.getString("name");
@@ -294,6 +311,40 @@ final class Engine implements WebExtension.MessageDelegate, WebExtension.PortDel
       default:
         throw new Exception("Неизвестная команда " + cmd);
     }
+  }
+
+  // ───────── закладки (их же показывает меню «Закладки») ─────────
+
+  /** Закладки: [{u: адрес, t: название}] */
+  synchronized JSONArray bookmarks() {
+    try {
+      return new JSONArray(prefs.getString("bookmarks", "[]"));
+    } catch (Exception e) {
+      return new JSONArray();
+    }
+  }
+
+  /** Добавить закладки из файла переноса; такие же адреса не повторяются. Возвращает, сколько добавлено. */
+  private synchronized int addBookmarks(JSONArray incoming) throws Exception {
+    final JSONArray a = bookmarks();
+    final java.util.Set<String> have = new java.util.HashSet<>();
+    for (int i = 0; i < a.length(); i++) {
+      final JSONObject b = a.optJSONObject(i);
+      if (b != null) have.add(b.optString("u"));
+    }
+    int added = 0;
+    for (int i = 0; i < incoming.length(); i++) {
+      final JSONObject b = incoming.optJSONObject(i);
+      if (b == null) continue;
+      final String u = b.optString("u", "");
+      if (!(u.startsWith("http://") || u.startsWith("https://")) || have.contains(u)) continue;
+      final String t = b.optString("t", "");
+      a.put(new JSONObject().put("u", u).put("t", t.isEmpty() ? u : t));
+      have.add(u);
+      added++;
+    }
+    if (added > 0) prefs.edit().putString("bookmarks", a.toString()).commit();
+    return added;
   }
 
   /**

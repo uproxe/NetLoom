@@ -53,6 +53,7 @@ final class Downloads {
     volatile int state = RUNNING;
     String error;
     long time;
+    boolean quiet; // файл сохранил сам NetLoom — без уведомлений
   }
 
   interface Listener {
@@ -143,6 +144,26 @@ final class Downloads {
     changed();
     progressNotification(it);
     new Thread(() -> run(it, response.body), "netloom-download").start();
+    return it;
+  }
+
+  /**
+   * Сохранить готовые данные в «Загрузки» (файл переноса NetLoom) и показать в списке загрузок.
+   * Работает в вызывающем потоке, возвращает запись после окончания записи.
+   */
+  Item save(String name, String mime, byte[] data) throws Exception {
+    final Item it = new Item();
+    it.id = System.currentTimeMillis();
+    it.time = it.id;
+    it.name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+    it.mime = mime;
+    it.total = data.length;
+    it.quiet = true;
+    synchronized (this) {
+      items.add(0, it);
+    }
+    run(it, new java.io.ByteArrayInputStream(data));
+    if (it.state != DONE) throw new Exception("Не получилось сохранить файл: " + it.error);
     return it;
   }
 
@@ -276,7 +297,7 @@ final class Downloads {
   }
 
   private void progressNotification(Item it) {
-    if (nm == null || it.state != RUNNING) return;
+    if (nm == null || it.quiet || it.state != RUNNING) return;
     final Notification.Builder b = builder().setContentTitle(it.name).setContentText(status(it)).setOngoing(true).setOnlyAlertOnce(true);
     if (it.total > 0) b.setProgress(100, (int) Math.min(100, it.done * 100 / it.total), false);
     else b.setProgress(0, 0, true);
@@ -289,7 +310,7 @@ final class Downloads {
   }
 
   private void finishedNotification(Item it) {
-    if (nm == null) return;
+    if (nm == null || it.quiet) return;
     final Notification.Builder b = builder().setAutoCancel(true).setContentTitle(it.name);
     if (it.state == DONE) {
       b.setSmallIcon(android.R.drawable.stat_sys_download_done).setContentText("Скачано · " + size(it.done) + " · нажмите, чтобы открыть");

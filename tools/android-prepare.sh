@@ -11,7 +11,7 @@ step() { echo; echo "==> $*"; }
 
 step "Общие библиотеки (те же, что на компьютере)"
 mkdir -p "$EXT/lib" "$EXT/filters"
-cp "$ROOT/ui/nlui/content/lib/filters.js" "$ROOT/ui/nlui/content/lib/links.js" "$ROOT/ui/nlui/content/lib/warp.js" "$EXT/lib/"
+cp "$ROOT/ui/nlui/content/lib/filters.js" "$ROOT/ui/nlui/content/lib/links.js" "$ROOT/ui/nlui/content/lib/warp.js" "$ROOT/ui/nlui/content/lib/backup.js" "$EXT/lib/"
 cp "$ROOT/ui/nlui/content/lib/netloom-rules.txt" "$EXT/filters/netloom-rules.txt"
 
 step "Списки фильтров"

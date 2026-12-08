@@ -95,6 +95,14 @@
       <button class="btn" id="expBookmarks">Экспорт закладок (HTML)</button>
       <button class="btn" id="expPasswords">Экспорт паролей (CSV)</button>
     </div>
+    <div class="row top-line" id="transfer">
+      <div class="grow">Перенос NetLoom целиком
+        <div class="muted">Закладки, история, пароли, VPN и настройки — одним файлом под паролем. Подходит для другого компьютера и для NetLoom на Android</div>
+      </div>
+      <button class="btn" id="bkExport">Сохранить в файл</button>
+      <button class="btn" id="bkImport">Загрузить из файла</button>
+    </div>
+    <div id="bkPanel" class="bk" hidden></div>
   </section>
 
   <section class="card" id="filters">
@@ -121,6 +129,7 @@
     </div>
   </section>
 </main>
+<script src="chrome://netloom/content/lib/backup.js"></script>
 <script src="chrome://netloom/content/settings.js"></script>
 </body>
 </html>

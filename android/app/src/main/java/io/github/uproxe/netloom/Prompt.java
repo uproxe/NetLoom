@@ -946,7 +946,7 @@ final class Prompt implements GeckoSession.PromptDelegate {
     if (prompt.type == FilePrompt.Type.MULTIPLE) {
       intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
     }
-    if (prompt.mimeTypes.length > 0) {
+    if (prompt.mimeTypes != null && prompt.mimeTypes.length > 0) {
       intent.putExtra(Intent.EXTRA_MIME_TYPES, prompt.mimeTypes);
     }
 

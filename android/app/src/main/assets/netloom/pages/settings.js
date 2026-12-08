@@ -221,6 +221,185 @@ $('clearNow').addEventListener('click', function () {
 });
 $('makeDefault').addEventListener('click', function () { send('appAction', { name: 'defaultBrowser' }); });
 
+// ───────── перенос NetLoom одним файлом ─────────
+const bkPanel = $('bkPanel');
+function bkShow(nodes) {
+  bkPanel.textContent = '';
+  bkPanel.className = 'bk';
+  nodes.forEach(function (n) { if (n) bkPanel.append(n); });
+  $('bkButtons').classList.add('hidden');
+}
+function bkHide() {
+  bkPanel.textContent = '';
+  bkPanel.className = 'hidden';
+  $('bkButtons').classList.remove('hidden');
+}
+function bkMsg(text, kind) {
+  const m = $('bkMsg');
+  if (!m) return;
+  m.className = 'msg' + (kind ? ' ' + kind : '');
+  m.textContent = text;
+}
+function bkCheck(key, label, count, on) {
+  const box = el('input', { type: 'checkbox' });
+  box.dataset.key = key;
+  box.checked = on !== false;
+  box.disabled = on === false;
+  return el('label', { cls: 'check' + (on === false ? ' muted' : '') }, [box, el('span', { text: label }),
+    count === null || count === undefined ? null : el('span', { cls: 'muted small', text: String(count) })]);
+}
+function bkWhat() {
+  const w = {};
+  bkPanel.querySelectorAll('input[type=checkbox]').forEach(function (b) { if (b.checked && !b.disabled) w[b.dataset.key] = true; });
+  return w;
+}
+function bkOnEnter(input, button) {
+  input.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); button.click(); } });
+}
+function bkAddedText(r) {
+  const parts = [];
+  if (r.bookmarks) parts.push(r.bookmarks + ' ' + plural(r.bookmarks, 'закладка', 'закладки', 'закладок'));
+  if (r.added) {
+    if (r.added.servers) parts.push('VPN-серверов: ' + r.added.servers);
+    if (r.added.subs) parts.push('подписок: ' + r.added.subs);
+    if (r.added.rules) parts.push('правил сайтов: ' + r.added.rules);
+  }
+  if (r.settings) parts.push('настройки');
+  return parts.length ? 'Перенесено: ' + parts.join(', ') + '.' : 'Нового в файле не нашлось — всё уже есть.';
+}
+
+$('bkExport').addEventListener('click', async function () {
+  let c = {};
+  try { c = await send('backupCounts'); } catch (e) { /* без чисел */ }
+  const pass = el('input', { type: 'password', placeholder: 'Пароль для файла — не короче ' + NCBackup.MIN_PASSWORD + ' символов', autocomplete: 'new-password' });
+  const pass2 = el('input', { type: 'password', placeholder: 'Пароль ещё раз', autocomplete: 'new-password' });
+  const go = el('button', { cls: 'primary', text: 'Сохранить' });
+  const vpnCount = (c.servers || 0) + (c.subs || 0);
+  bkShow([
+    el('div', { cls: 'sub', text: 'Что сохранить' }),
+    bkCheck('bookmarks', 'Закладки', c.bookmarks),
+    bkCheck('settings', 'VPN и настройки', vpnCount ? 'серверов ' + (c.servers || 0) + ', подписок ' + (c.subs || 0) : null),
+    pass, pass2,
+    el('div', { cls: 'sub', text: 'Без этого пароля файл не открыть — запомните его. В файле ключи ваших VPN-серверов, поэтому храните его в надёжном месте.' }),
+    el('div', { cls: 'actions' }, [go, el('button', { text: 'Отмена', onclick: bkHide })]),
+    el('div', { cls: 'msg', id: 'bkMsg' })
+  ]);
+  bkOnEnter(pass2, go);
+  go.addEventListener('click', async function () {
+    if (go.dataset.done) return bkHide();
+    const what = bkWhat();
+    if (!what.bookmarks && !what.settings) return bkMsg('Отметьте, что сохранить', 'err');
+    if (pass.value.length < NCBackup.MIN_PASSWORD) return bkMsg('Пароль для файла — не короче ' + NCBackup.MIN_PASSWORD + ' символов', 'err');
+    if (pass.value !== pass2.value) return bkMsg('Пароли не совпадают', 'err');
+    go.disabled = true;
+    bkMsg('Шифрую…');
+    try {
+      const data = await send('backupData', { what: what });
+      const app = (S && S.app) || {};
+      const text = await NCBackup.seal(data, pass.value, { app: 'NetLoom ' + (app.version || ''), platform: 'android' });
+      const r = await send('backupSave', { name: NCBackup.fileName(), text: text });
+      pass.value = pass2.value = '';
+      const sum = NCBackup.summary(data);
+      const parts = [];
+      if (sum.bookmarks) parts.push(sum.bookmarks + ' ' + plural(sum.bookmarks, 'закладка', 'закладки', 'закладок'));
+      if (data.netloom) parts.push('VPN и настройки');
+      bkMsg('Сохранено в «Загрузки» (' + r.name + '): ' + (parts.join(', ') || 'настройки') +
+        '. Чтобы перенести, откройте этот файл в настройках NetLoom на другом устройстве.', 'ok');
+      go.textContent = 'Готово';
+      go.dataset.done = '1';
+    } catch (e) {
+      bkMsg(e.message, 'err');
+    }
+    go.disabled = false;
+  });
+  pass.focus();
+});
+
+$('bkImport').addEventListener('click', function () {
+  $('bkFile').value = '';
+  $('bkFile').click();
+});
+$('bkFile').addEventListener('change', async function () {
+  const f = this.files && this.files[0];
+  if (!f) return;
+  let text, env;
+  try {
+    if (f.size > 64 * 1024 * 1024) throw new Error('Это не файл переноса NetLoom');
+    text = await f.text();
+    env = NCBackup.peek(text);
+  } catch (e) {
+    bkShow([el('div', { cls: 'title', text: f.name }), el('div', { cls: 'msg err', id: 'bkMsg', text: e.message }),
+      el('div', { cls: 'actions' }, [el('button', { text: 'Закрыть', onclick: bkHide })])]);
+    return;
+  }
+  const from = [env.from && env.from.app, env.from && NCBackup.platformName(env.from.platform)].filter(Boolean).join(', ');
+  const created = new Date(env.created);
+  const when = isNaN(created) ? '' : created.toLocaleString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const pass = el('input', { type: 'password', placeholder: 'Пароль от файла', autocomplete: 'off' });
+  const open = el('button', { cls: 'primary', text: 'Открыть' });
+  bkShow([
+    el('div', { cls: 'title', text: f.name }),
+    el('div', { cls: 'sub', text: (when ? 'Сохранён ' + when : '') + (from ? ' · ' + from : '') }),
+    pass,
+    el('div', { cls: 'actions' }, [open, el('button', { text: 'Отмена', onclick: bkHide })]),
+    el('div', { cls: 'msg', id: 'bkMsg' })
+  ]);
+  bkOnEnter(pass, open);
+  pass.focus();
+  open.addEventListener('click', async function () {
+    open.disabled = true;
+    bkMsg('Расшифровываю…');
+    let payload;
+    try {
+      payload = await NCBackup.unseal(text, pass.value);
+    } catch (e) {
+      open.disabled = false;
+      bkMsg(e.message, 'err');
+      return;
+    }
+    pass.value = '';
+    const sum = NCBackup.summary(payload);
+    const vpn = [];
+    if (sum.servers) vpn.push('серверов ' + sum.servers);
+    if (sum.subs) vpn.push('подписок ' + sum.subs);
+    if (sum.rules) vpn.push('правил ' + sum.rules);
+    const go = el('button', { cls: 'primary', text: 'Перенести' });
+    const skipped = [];
+    if (sum.history) skipped.push('история (' + sum.history + ')');
+    if (sum.logins) skipped.push('пароли (' + sum.logins + ')');
+    bkShow([
+      el('div', { cls: 'title', text: f.name }),
+      el('div', { cls: 'sub', text: 'Что перенести' }),
+      bkCheck('bookmarks', 'Закладки', sum.bookmarks, sum.bookmarks > 0),
+      bkCheck('settings', 'VPN и настройки', vpn.join(', ') || null, sum.settings),
+      skipped.length ? el('div', { cls: 'sub', text: 'Не переносятся: ' + skipped.join(', ') +
+        ' — NetLoom для Android их не хранит. Откройте файл в NetLoom на компьютере, чтобы перенести их туда.' }) : null,
+      el('div', { cls: 'sub', text: 'Закладки и серверы добавятся к вашим, повторы пропускаются. Свой WARP у телефона остаётся.' }),
+      el('div', { cls: 'actions' }, [go, el('button', { text: 'Отмена', onclick: bkHide })]),
+      el('div', { cls: 'msg', id: 'bkMsg' })
+    ]);
+    go.addEventListener('click', async function () {
+      if (go.dataset.done) return bkHide();
+      const what = bkWhat();
+      if (!what.bookmarks && !what.settings) return bkMsg('Отметьте, что перенести', 'err');
+      go.disabled = true;
+      bkMsg('Переношу…');
+      try {
+        const r = await send('backupImport', { what: what,
+          payload: { bookmarks: payload.bookmarks, netloom: payload.netloom, prefs: payload.prefs } });
+        bkMsg(bkAddedText(r), 'ok');
+        go.textContent = 'Готово';
+        go.dataset.done = '1';
+        go.disabled = false;
+        render();
+      } catch (e) {
+        go.disabled = false;
+        bkMsg(e.message, 'err');
+      }
+    });
+  });
+});
+
 browser.runtime.onMessage.addListener(function (m) { if (m && m.type === 'stateChanged') render(); });
 render().then(function () {
   if (location.hash) { const t = document.querySelector(location.hash); if (t) t.scrollIntoView(); }

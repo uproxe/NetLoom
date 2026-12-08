@@ -12,4 +12,6 @@ cp "$UI/netloom.cfg" "$DEST/netloom.cfg"
 cp "$UI/distribution/policies.json" "$DEST/distribution/policies.json"
 rm -rf "$DEST/nlui"
 cp -r "$UI/nlui" "$DEST/nlui"
+# версия NetLoom — для «О программе» и шапки файла переноса
+cp "$ROOT/VERSION" "$DEST/nlui/content/version.txt" 2>/dev/null || true
 echo "Интерфейс NetLoom наложен на $DEST"

@@ -36,3 +36,13 @@ textarea { margin-top: 10px; }
 .btn.big { height: 38px; }
 @media (max-width: 620px) { .grid4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 #allowList:empty + .rule-add { border-top: 0; }
+
+/* перенос NetLoom целиком */
+.bk { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin: 4px 0 10px; background: var(--bg); }
+.bk .what { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 16px; margin: 6px 0 12px; }
+.bk .what label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.bk .what label.off { opacity: .5; cursor: default; }
+.bk .what .n { color: var(--muted); font-size: 12px; }
+.bk .fields { display: flex; flex-direction: column; gap: 8px; max-width: 380px; }
+.bk .note { margin: 10px 0; }
+.bk .done { color: var(--ok); }

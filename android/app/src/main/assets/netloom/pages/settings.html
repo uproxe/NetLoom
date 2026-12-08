@@ -99,12 +99,24 @@
     <div class="actions"><button id="makeDefault">Сделать браузером по умолчанию</button></div>
   </div>
 
+  <h2 id="transfer">Перенос NetLoom</h2>
+  <div class="card">
+    <div class="row"><div class="grow">
+      <div>Всё одним файлом</div>
+      <div class="sub">Закладки, VPN-серверы, подписки, правила сайтов и настройки — в файле под паролем. Файл открывается в NetLoom на компьютере и на другом телефоне.</div>
+    </div></div>
+    <div id="bkPanel" class="hidden"></div>
+    <div class="actions" id="bkButtons"><button id="bkExport">Сохранить в файл</button><button id="bkImport">Загрузить из файла</button></div>
+    <input type="file" id="bkFile" class="hidden">
+  </div>
+
   <h2>О программе</h2>
   <div class="card">
     <div class="row"><div class="grow"><div>NetLoom <span id="ver"></span></div><div class="sub" id="engine"></div></div></div>
     <div class="row"><div class="grow small muted">Без аккаунтов и телеметрии. Исходный код: github.com/uproxe/NetLoom</div></div>
   </div>
 
+  <script src="../lib/backup.js"></script>
   <script src="settings.js"></script>
 </body>
 </html>

@@ -6,6 +6,7 @@
 const { NetLoom } = ChromeUtils.importESModule("chrome://netloom/content/NetLoomService.sys.mjs");
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  AppConstants: "resource://gre/modules/AppConstants.sys.mjs",
   BookmarkHTMLUtils: "resource://gre/modules/BookmarkHTMLUtils.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
   MigrationUtils: "resource:///modules/MigrationUtils.sys.mjs",
@@ -159,10 +160,11 @@ $("ppChange").addEventListener("click", async () => {
   renderPrivacy();
 });
 $("adblock").addEventListener("change", e => NetLoom.setAdblock(e.target.checked));
-$("clearCookies").addEventListener("change", e => {
-  if (e.target.checked) for (const [k, v] of Object.entries(CLEAR_ON)) prefs.setBool(k, v);
+function setClearCookies(on) {
+  if (on) for (const [k, v] of Object.entries(CLEAR_ON)) prefs.setBool(k, v);
   else prefs.setBool("privacy.sanitize.sanitizeOnShutdown", false);
-});
+}
+$("clearCookies").addEventListener("change", e => setClearCookies(e.target.checked));
 $("rfp").addEventListener("change", e => prefs.setBool("privacy.resistFingerprinting", e.target.checked));
 $("safebrowsing").addEventListener("change", e => NetLoom.setSecurity(e.target.checked));
 
@@ -343,6 +345,375 @@ $("expPasswords").addEventListener("click", () => {
   $("impResult").textContent = "В открывшемся окне паролей: меню «⋯» → «Экспорт паролей».";
 });
 
+// ═════════ Перенос NetLoom целиком (файл .netloom под паролем) ═════════
+const BK_ROOTS = { toolbar: "toolbar_____", menu: "menu________", unfiled: "unfiled_____", mobile: "mobile______" };
+const BK_WHAT = [
+  ["bookmarks", "Закладки"],
+  ["history", "История"],
+  ["logins", "Пароли"],
+  ["settings", "VPN и настройки"],
+];
+const bkPanel = $("bkPanel");
+const validUrl = u => {
+  try {
+    return /^(https?|ftp|file):$/.test(new URL(u).protocol);
+  } catch (e) {
+    return false;
+  }
+};
+/** Версия NetLoom (кладётся при сборке в version.txt) */
+let nlVersionCache = null;
+async function nlVersion() {
+  if (nlVersionCache === null) {
+    try {
+      nlVersionCache = (await (await fetch("chrome://netloom/content/version.txt")).text()).trim();
+    } catch (e) {
+      nlVersionCache = "";
+    }
+  }
+  return nlVersionCache;
+}
+const plural = (n, one, few, many) => n + " " + (n % 10 === 1 && n % 100 !== 11 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? few : many);
+
+function bkShow(children) {
+  bkPanel.textContent = "";
+  children.forEach(c => c && bkPanel.append(c));
+  bkPanel.hidden = false;
+}
+function bkMsg(text, ok) {
+  const m = $("bkMsg");
+  if (m) {
+    m.textContent = text;
+    m.className = "note " + (ok ? "done" : "err");
+  }
+}
+function bkChecks(counts) {
+  return el("div", { class: "what" }, BK_WHAT.map(([k, title]) => {
+    const n = counts[k];
+    const box = el("input", { type: "checkbox", "data-what": k });
+    box.checked = n !== 0;
+    box.disabled = n === 0;
+    return el("label", { class: n === 0 ? "off" : "" }, [box, el("span", { text: title }), typeof n === "number" ? el("span", { class: "n", text: String(n) }) : null]);
+  }));
+}
+function bkSelected() {
+  const what = {};
+  bkPanel.querySelectorAll("[data-what]").forEach(b => (what[b.dataset.what] = b.checked && !b.disabled));
+  return what;
+}
+async function bkPick(mode) {
+  const fp = Cc["@mozilla.org/filepicker;1"].createInstance(Ci.nsIFilePicker);
+  fp.init(window.browsingContext, mode === "save" ? "Сохранить перенос NetLoom" : "Файл переноса NetLoom", mode === "save" ? Ci.nsIFilePicker.modeSave : Ci.nsIFilePicker.modeOpen);
+  fp.appendFilter("Перенос NetLoom", "*.netloom");
+  fp.appendFilters(Ci.nsIFilePicker.filterAll);
+  if (mode === "save") fp.defaultString = NCBackup.fileName();
+  const res = await new Promise(r => fp.open(r));
+  return res === Ci.nsIFilePicker.returnOK || res === Ci.nsIFilePicker.returnReplace ? fp.file.path : null;
+}
+
+/** Сколько чего есть в этом браузере */
+async function bkCounts() {
+  const P = lazy.PlacesUtils;
+  const db = await P.promiseDBConnection();
+  const one = async sql => (await db.execute(sql))[0].getResultByIndex(0);
+  return {
+    bookmarks: await one("SELECT count(*) FROM moz_bookmarks b JOIN moz_places h ON h.id = b.fk WHERE b.type = 1 AND substr(h.url, 1, 6) <> 'place:'"),
+    history: await one("SELECT count(*) FROM moz_places WHERE visit_count > 0 AND hidden = 0 AND last_visit_date NOT NULL"),
+    logins: await Services.logins.countLoginsAsync("", "", ""),
+    settings: undefined,
+  };
+}
+
+/** Собрать данные для файла */
+async function bkCollect(what) {
+  const P = lazy.PlacesUtils;
+  const out = {};
+  if (what.logins && primaryPasswordSet()) {
+    // выгрузить пароли можно, только введя мастер-пароль ещё раз (как при показе паролей)
+    const token = Cc["@mozilla.org/security/internalkeytoken;1"].createInstance(Ci.nsIPKCS11Token);
+    token.logout();
+    try {
+      token.login();
+    } catch (e) {
+      // отказ от ввода
+    }
+    if (!token.isLoggedIn) throw new Error("Чтобы сохранить пароли, введите мастер-пароль NetLoom");
+  }
+  if (what.bookmarks) {
+    const tree = await P.promiseBookmarksTree(P.bookmarks.rootGuid);
+    const conv = nodes =>
+      (nodes || [])
+        .map(n => {
+          if (n.type === P.TYPE_X_MOZ_PLACE_CONTAINER) return { title: n.title || "", children: conv(n.children) };
+          if (n.type === P.TYPE_X_MOZ_PLACE && n.uri && validUrl(n.uri)) return { title: n.title || "", url: n.uri };
+          return null;
+        })
+        .filter(Boolean);
+    out.bookmarks = Object.entries(BK_ROOTS)
+      .map(([root, guid]) => ({ root, children: conv((tree.children || []).find(c => c.guid === guid)?.children) }))
+      .filter(r => r.children.length);
+  }
+  if (what.history) {
+    const db = await P.promiseDBConnection();
+    const rows = await db.execute(
+      "SELECT url, title, last_visit_date, visit_count FROM moz_places WHERE visit_count > 0 AND hidden = 0 " +
+        "AND last_visit_date NOT NULL ORDER BY last_visit_date DESC LIMIT 50000"
+    );
+    out.history = rows
+      .map(r => ({
+        url: r.getResultByName("url"),
+        title: r.getResultByName("title") || "",
+        last: Math.floor(r.getResultByName("last_visit_date") / 1000),
+        count: r.getResultByName("visit_count"),
+      }))
+      .filter(h => validUrl(h.url));
+  }
+  if (what.logins) {
+    out.logins = (await Services.logins.getAllLogins()).map(l => {
+      l.QueryInterface(Ci.nsILoginMetaInfo);
+      return {
+        origin: l.origin, formActionOrigin: l.formActionOrigin, httpRealm: l.httpRealm,
+        username: l.username, password: l.password, usernameField: l.usernameField, passwordField: l.passwordField,
+        timeCreated: l.timeCreated, timePasswordChanged: l.timePasswordChanged, timeLastUsed: l.timeLastUsed, timesUsed: l.timesUsed,
+      };
+    });
+  }
+  if (what.settings) {
+    out.netloom = NetLoom.exportSettings();
+    const engine = await searchService().getDefault();
+    const name = engine?.name || "";
+    out.prefs = {
+      search: /яндекс|yandex/i.test(name) ? "yandex" : /google/i.test(name) ? "google" : /duckduckgo/i.test(name) ? "duckduckgo" : "",
+      searchName: name,
+      startup: prefs.int("browser.startup.page", 3) === 3 ? 3 : 1,
+      clearCookies: $("clearCookies").checked,
+      rfp: prefs.bool("privacy.resistFingerprinting"),
+    };
+  }
+  return out;
+}
+
+async function bkImportBookmarks(roots) {
+  const P = lazy.PlacesUtils;
+  let added = 0;
+  const build = n => ({
+    type: P.bookmarks.TYPE_FOLDER,
+    title: String(n.title || "Папка"),
+    children: (n.children || [])
+      .map(c => (c.children ? build(c) : c.url && validUrl(c.url) ? (added++, { url: c.url, title: String(c.title || "") }) : null))
+      .filter(Boolean),
+  });
+  // папки с тем же названием объединяются, закладки с тем же адресом в папке не повторяются
+  async function merge(parentGuid, nodes) {
+    const tree = await P.promiseBookmarksTree(parentGuid).catch(() => null);
+    const existing = tree?.children || [];
+    const urls = new Set(existing.filter(n => n.uri).map(n => n.uri));
+    const folders = new Map(existing.filter(n => n.type === P.TYPE_X_MOZ_PLACE_CONTAINER).map(n => [n.title || "", n.guid]));
+    const fresh = [];
+    for (const n of nodes || []) {
+      if (n.children) {
+        const guid = folders.get(n.title || "");
+        if (guid) await merge(guid, n.children);
+        else fresh.push(build(n));
+      } else if (n.url && validUrl(n.url) && !urls.has(n.url)) {
+        urls.add(n.url);
+        fresh.push({ url: n.url, title: String(n.title || "") });
+        added++;
+      }
+    }
+    if (fresh.length) await P.bookmarks.insertTree({ guid: parentGuid, children: fresh });
+  }
+  for (const r of roots || []) {
+    if (BK_ROOTS[r.root]) await merge(BK_ROOTS[r.root], r.children);
+  }
+  return added;
+}
+
+async function bkImportHistory(list) {
+  const P = lazy.PlacesUtils;
+  // уже посещённые здесь адреса не трогаем — повторная загрузка ничего не удвоит
+  const db = await P.promiseDBConnection();
+  const known = new Set((await db.execute("SELECT url FROM moz_places WHERE visit_count > 0")).map(r => r.getResultByIndex(0)));
+  const items = (list || [])
+    .filter(h => h.url && validUrl(h.url) && !known.has(h.url))
+    .map(h => ({ url: h.url, title: h.title || undefined, visits: [{ date: new Date(h.last || Date.now()), transition: P.history.TRANSITIONS.LINK }] }));
+  let added = 0;
+  for (let i = 0; i < items.length; i += 500) {
+    const chunk = items.slice(i, i + 500);
+    try {
+      await P.history.insertMany(chunk);
+      added += chunk.length;
+    } catch (e) {
+      console.error("NetLoom: история", e);
+    }
+  }
+  return added;
+}
+
+async function bkImportLogins(list) {
+  const data = (list || [])
+    .filter(l => l.origin && l.password)
+    .map(l => ({
+      origin: l.origin, formActionOrigin: l.formActionOrigin ?? null, httpRealm: l.httpRealm ?? null,
+      username: l.username || "", password: l.password, usernameElement: l.usernameField || "", passwordElement: l.passwordField || "",
+      timeCreated: l.timeCreated, timePasswordChanged: l.timePasswordChanged, timeLastUsed: l.timeLastUsed, timesUsed: l.timesUsed,
+    }));
+  if (!data.length) return { added: 0, modified: 0 };
+  const summary = await lazy.LoginHelper.maybeImportLogins(data);
+  return {
+    added: summary.filter(x => x.result === "added").length,
+    modified: summary.filter(x => x.result === "modified").length,
+  };
+}
+
+async function bkImportPrefs(p) {
+  if (!p) return;
+  const search = searchService();
+  if (p.searchName || p.search) {
+    const engines = await search.getVisibleEngines();
+    const e =
+      engines.find(x => x.name === p.searchName) ||
+      engines.find(x => ({ yandex: /яндекс|yandex/i, google: /google/i, duckduckgo: /duckduckgo/i })[p.search]?.test(x.name));
+    const reason = search.CHANGE_REASON?.USER ?? Ci.nsISearchService?.CHANGE_REASON_USER;
+    if (e) await search.setDefault(e, reason);
+  }
+  if (p.startup === 1 || p.startup === 3) Services.prefs.setIntPref("browser.startup.page", p.startup);
+  if (typeof p.clearCookies === "boolean") setClearCookies(p.clearCookies);
+  if (typeof p.rfp === "boolean") prefs.setBool("privacy.resistFingerprinting", p.rfp);
+}
+
+// сохранить в файл
+$("bkExport").addEventListener("click", async () => {
+  const counts = await bkCounts().catch(() => ({}));
+  const pass = el("input", { type: "password", placeholder: "Пароль для файла — не короче " + NCBackup.MIN_PASSWORD + " символов", autocomplete: "new-password" });
+  const pass2 = el("input", { type: "password", placeholder: "Пароль ещё раз", autocomplete: "new-password" });
+  const go = el("button", { class: "btn primary", text: "Сохранить…" });
+  bkShow([
+    el("div", { class: "sub-title", text: "Что сохранить" }),
+    bkChecks(counts),
+    el("div", { class: "fields" }, [pass, pass2]),
+    el("div", { class: "muted note", text: "Без этого пароля файл не открыть — запомните его. Храните файл в надёжном месте: в нём ваши пароли и ключи VPN." }),
+    el("div", { class: "row tight" }, [go, el("button", { class: "btn", text: "Отмена", onclick: () => (bkPanel.hidden = true) })]),
+    el("div", { id: "bkMsg", class: "note" }),
+  ]);
+  pass.focus();
+  go.addEventListener("click", async () => {
+    const what = bkSelected();
+    if (!Object.values(what).some(Boolean)) return bkMsg("Отметьте, что сохранить");
+    if (pass.value.length < NCBackup.MIN_PASSWORD) return bkMsg("Пароль для файла — не короче " + NCBackup.MIN_PASSWORD + " символов");
+    if (pass.value !== pass2.value) return bkMsg("Пароли не совпадают");
+    go.disabled = true;
+    try {
+      bkMsg("Собираю данные…", true);
+      const payload = await bkCollect(what);
+      const path = await bkPick("save");
+      if (!path) return bkMsg("");
+      bkMsg("Шифрую…", true);
+      const text = await NCBackup.seal(payload, pass.value, {
+        app: ("NetLoom " + (await nlVersion())).trim(),
+        platform: lazy.AppConstants.platform,
+      });
+      await IOUtils.writeUTF8(path.endsWith(".netloom") ? path : path + ".netloom", text);
+      const s = NCBackup.summary(payload);
+      bkMsg(
+        "Сохранено: " + [
+          what.bookmarks && plural(s.bookmarks, "закладка", "закладки", "закладок"),
+          what.history && plural(s.history, "запись истории", "записи истории", "записей истории"),
+          what.logins && plural(s.logins, "пароль", "пароля", "паролей"),
+          what.settings && "VPN и настройки",
+        ].filter(Boolean).join(", ") + ". Чтобы перенести, откройте этот файл в настройках NetLoom на другом устройстве.",
+        true
+      );
+      pass.value = pass2.value = "";
+    } catch (e) {
+      bkMsg(e.message);
+    } finally {
+      go.disabled = false;
+    }
+  });
+});
+
+// загрузить из файла
+$("bkImport").addEventListener("click", async () => {
+  const path = await bkPick("open");
+  if (!path) return;
+  let text, env;
+  try {
+    text = await IOUtils.readUTF8(path);
+    env = NCBackup.peek(text);
+  } catch (e) {
+    bkShow([el("div", { class: "err note", text: e.name === "NotFoundError" ? "Файл не найден" : e.message })]);
+    return;
+  }
+  const when = new Date(env.created).toLocaleString("ru-RU", { dateStyle: "long", timeStyle: "short" });
+  const from = [env.from?.app, NCBackup.platformName(env.from?.platform)].filter(Boolean).join(", ");
+  const pass = el("input", { type: "password", placeholder: "Пароль от файла", autocomplete: "off" });
+  const open = el("button", { class: "btn primary", text: "Открыть" });
+  bkShow([
+    el("div", { class: "sub-title", text: "Файл сохранён " + when + (from ? " · " + from : "") }),
+    el("div", { class: "row tight" }, [pass, open, el("button", { class: "btn", text: "Отмена", onclick: () => (bkPanel.hidden = true) })]),
+    el("div", { id: "bkMsg", class: "note" }),
+  ]);
+  pass.focus();
+  pass.addEventListener("keydown", e => e.key === "Enter" && open.click());
+  open.addEventListener("click", async () => {
+    open.disabled = true;
+    let payload;
+    try {
+      bkMsg("Расшифровываю…", true);
+      payload = await NCBackup.unseal(text, pass.value);
+    } catch (e) {
+      open.disabled = false;
+      return bkMsg(e.message);
+    }
+    const s = NCBackup.summary(payload);
+    const counts = { bookmarks: s.bookmarks, history: s.history, logins: s.logins, settings: s.settings ? undefined : 0 };
+    const go = el("button", { class: "btn primary", text: "Перенести" });
+    bkShow([
+      el("div", { class: "sub-title", text: "Что перенести из файла" }),
+      bkChecks(counts),
+      el("div", { class: "muted note", text: "Ничего не удаляется: закладки, пароли и серверы добавляются к тем, что уже есть, повторы пропускаются. Настройки и правила сайтов берутся из файла." }),
+      el("div", { class: "row tight" }, [go, el("button", { class: "btn", text: "Отмена", onclick: () => (bkPanel.hidden = true) })]),
+      el("div", { id: "bkMsg", class: "note" }),
+    ]);
+    go.addEventListener("click", async () => {
+      const what = bkSelected();
+      if (!Object.values(what).some(Boolean)) return bkMsg("Отметьте, что перенести");
+      go.disabled = true;
+      const done = [];
+      try {
+        if (what.bookmarks) {
+          bkMsg("Переношу закладки…", true);
+          done.push(plural(await bkImportBookmarks(payload.bookmarks), "закладка", "закладки", "закладок"));
+        }
+        if (what.history) {
+          bkMsg("Переношу историю…", true);
+          done.push(plural(await bkImportHistory(payload.history), "запись истории", "записи истории", "записей истории"));
+        }
+        if (what.logins) {
+          bkMsg("Переношу пароли…", true);
+          const r = await bkImportLogins(payload.logins);
+          done.push(plural(r.added, "пароль", "пароля", "паролей") + (r.modified ? " (ещё " + r.modified + " обновлено)" : ""));
+        }
+        if (what.settings) {
+          const a = await NetLoom.importSettings(payload.netloom || {});
+          await bkImportPrefs(payload.prefs);
+          done.push(
+            "VPN-серверов: " + a.servers + (a.subs ? ", подписок: " + a.subs : "") + (a.rules ? ", правил сайтов: " + a.rules : "") + ", настройки"
+          );
+        }
+        bkMsg("Перенесено: " + done.join("; ") + ".", true);
+        renderAll();
+        renderGeneral();
+      } catch (e) {
+        bkMsg((done.length ? "Перенесено: " + done.join("; ") + ". " : "") + "Ошибка: " + e.message);
+      } finally {
+        go.disabled = false;
+      }
+    });
+  });
+});
+
 // ═════════ Фильтры ═════════
 function renderFilters() {
   const st = NetLoom.engineStats;
@@ -378,7 +749,7 @@ $("listsUpdate").addEventListener("click", async e => {
   }
 });
 
-$("version").textContent = "· движок " + Services.appinfo.version;
+nlVersion().then(v => ($("version").textContent = (v ? v + " " : "") + "· движок " + Services.appinfo.version));
 $("repoLink").addEventListener("click", e => {
   e.preventDefault();
   topWin().openTrustedLinkIn(e.target.href, "tab");
