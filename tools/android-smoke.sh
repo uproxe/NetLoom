@@ -95,7 +95,7 @@ if w is not None and d is not None and checked:
     cy = (box(checked[0])[1] + box(checked[0])[3]) // 2
     if abs(cy - dy) < abs(cy - wy):
         x = (box(w)[0] + box(w)[2]) // 2
-        print(x, wy - (dy - wy))
+        print(x, wy)
 PY
 sleep 2
 shot 13-warp-selected
