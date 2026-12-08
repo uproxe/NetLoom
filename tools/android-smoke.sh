@@ -48,6 +48,43 @@ shot 6-site-2
 
 tap vpn; sleep 4
 shot 7-vpn
+tap vpn; sleep 3   # выключить обратно
+
+# страница ошибки: самоподписанный сертификат — своя страница с кнопкой «Всё равно открыть»
+adb shell am start -W -a android.intent.action.VIEW -d "https://self-signed.badssl.com/" -n $PKG/.MainActivity
+sleep 12
+shot 8-cert-error
+tap "Всё равно открыть"; sleep 2
+shot 9-cert-confirm
+tap "OK" ; tap "ОК"; sleep 10
+shot 10-cert-opened
+
+# сайт не найден
+adb shell am start -W -a android.intent.action.VIEW -d "https://no-such-host.netloom.invalid/" -n $PKG/.MainActivity
+sleep 10
+shot 11-not-found
+
+# загрузка файла: ход и готовый файл в меню «Загрузки»
+adb shell am start -W -a android.intent.action.VIEW -d "https://github.com/Diniboy1123/usque/releases/download/v4.2.1/checksums.txt" -n $PKG/.MainActivity
+sleep 15
+tap menu; sleep 2
+tap "Загрузки"; sleep 2
+shot 12-downloads
+adb shell input keyevent KEYCODE_BACK; sleep 1
+adb shell ls -la /sdcard/Download/ 2>/dev/null | grep -i checksums && echo "файл в папке «Загрузки» — есть" || echo "::warning::файла в папке «Загрузки» нет"
+
+# Cloudflare WARP: выбрать в настройках и включить VPN кнопкой на панели
+tap menu; sleep 2
+tap "Настройки и VPN"; sleep 8
+tap "Cloudflare WARP"; sleep 2
+shot 13-warp-selected
+adb shell input keyevent KEYCODE_BACK; sleep 2
+tap vpn; sleep 45
+tap menu; sleep 2
+tap "Настройки и VPN"; sleep 8
+shot 14-warp-status
+adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 && adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
+grep -o 'text="[^"]*\(Подключ\|WARP\|Ошибка\)[^"]*"' /tmp/ui.xml | head -5 || true
 
 echo "── журнал приложения ──"
 adb logcat -d | grep -E "NetLoom|GeckoConsole|JavaScript Error|E GeckoView|AndroidRuntime|FATAL" | grep -v "^--" | tail -80

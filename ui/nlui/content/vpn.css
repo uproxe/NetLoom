@@ -13,6 +13,12 @@ body { width: 380px; background: var(--surface); overflow-x: hidden; }
 .srv .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .srv .ping { font-size: 12px; color: var(--muted); width: 54px; text-align: right; }
 .srv .ping.good { color: var(--ok); }
+.srv.builtin .tag { color: var(--accent); }
+.srv.builtin { height: 44px; }
+.srv.builtin .name { display: flex; flex-direction: column; line-height: 1.25; }
+.srv .info { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.hint { margin: 4px 8px 6px; font-size: 11px; line-height: 1.4; color: var(--muted); }
+.hint .reset { display: block; margin-top: 4px; }
 .empty { padding: 14px 8px; color: var(--muted); }
 .route { display: flex; flex-direction: column; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--border); }
 .check { display: flex; align-items: center; gap: 10px; cursor: pointer; }

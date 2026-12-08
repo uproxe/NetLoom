@@ -3,6 +3,7 @@
 const assert = require('assert');
 const F = require('../ui/nlui/content/lib/filters.js');
 const L = require('../ui/nlui/content/lib/links.js');
+const W = require('../ui/nlui/content/lib/warp.js');
 
 let passed = 0;
 function test(name, fn) {
@@ -342,4 +343,90 @@ test('подписка userinfo'
   assert.strictEqual(i.expire, 1767225600);
 });
 
-console.log((process.exitCode ? 'Есть ошибки. ' : 'Все тесты пройдены. ') + 'Успешно: ' + passed);
+// ───────── VPN без своего сервера: WARP и «Обход блокировок» ─────────
+test('WARP: X25519 по RFC 7748', function () {
+  const h = function (s) { return Uint8Array.from(Buffer.from(s, 'hex')); };
+  const out = Buffer.from(W.x25519(h('a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4'),
+    h('e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c'))).toString('hex');
+  assert.strictEqual(out, 'c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552');
+});
+test('WARP: ключ P-256 подписывает и проверяется', function () {
+  const crypto = require('crypto');
+  const k = W.ecKeypair();
+  const priv = crypto.createPrivateKey({ key: Buffer.from(k.sec1), format: 'der', type: 'sec1' });
+  const pub = crypto.createPublicKey({ key: Buffer.from(k.spki), format: 'der', type: 'spki' });
+  assert.ok(crypto.verify('sha256', Buffer.from('x'), pub, crypto.sign('sha256', Buffer.from('x'), priv)));
+});
+test('обход блокировок: по спискам и без них', function () {
+  const a = W.dpiConfig({ user: 'u', pass: 'p' }, '/x/rules/');
+  assert.strictEqual(a.route.final, 'direct');
+  assert.strictEqual(a.route.rule_set[0].path, '/x/rules/geosite-ru-blocked.srs');
+  assert.ok(a.route.rules.some(function (r) { return r.tls_fragment && r.rule_set; }));
+  assert.ok(a.route.rules.some(function (r) { return r.action === 'resolve' && r.server === 'remote'; }));
+  assert.strictEqual(a.inbounds[0].users[0].username, 'u');
+  const b = W.dpiConfig({ user: 'u', pass: 'p' }, '');
+  assert.strictEqual(b.route.rule_set, undefined);
+  assert.deepStrictEqual(b.route.rules[1].port, [443]);
+});
+test('WARP: способы, порядок и проверка ответа Cloudflare', function () {
+  assert.deepStrictEqual(W.order(), ['h3', 'h2', 'wg']);
+  assert.deepStrictEqual(W.order('h2'), ['h2', 'h3', 'wg']);
+  assert.strictEqual(W.launch('h2', { id: 1 }, { user: 'u', pass: 'p' }).http2, true);
+  const wg = W.launch('wg', { private_key: 'k', peer_public_key: 'p', endpoint: 'e', address: [], reserved: [0, 0, 0] }, { user: 'u', pass: 'p' });
+  assert.strictEqual(wg.core, 'xray');
+  assert.strictEqual(wg.config.outbounds[0].protocol, 'wireguard');
+  assert.ok(W.traceOk('ip=1.2.3.4\nwarp=on\n'));
+  assert.ok(!W.traceOk('warp=off'));
+  assert.ok(W.BUILTIN['builtin:warp'] && W.BUILTIN['builtin:dpi']);
+});
+
+// подключение WARP с подменённой сетью: первый способ не работает, второй работает
+async function asyncTests() {
+  async function atest(name, fn) {
+    try { await fn(); passed++; } catch (e) { console.error('✗ ' + name + '\n  ' + e.message); process.exitCode = 1; }
+  }
+  function env(over) {
+    const calls = [];
+    const e = Object.assign({
+      store: {}, save: function () {}, note: function () {}, cancelled: function () { return false; },
+      creds: function () { return { user: 'u', pass: 'p' }; },
+      http: async function (req) {
+        calls.push(req.method + ' ' + req.url.replace(W.API, ''));
+        if (req.method === 'POST') return { status: 200, body: JSON.stringify({ id: 'id1', token: 't', config: { client_id: 'AQID',
+          interface: { addresses: { v4: '172.16.0.2', v6: '2606::2' } }, peers: [{ public_key: 'pk', endpoint: { v4: '1.2.3.4:0', v6: '[2606::1]:0' } }] } }) };
+        return { status: 200, body: JSON.stringify({ config: { interface: { addresses: { v4: '172.16.0.2' } },
+          peers: [{ public_key: '-----BEGIN PUBLIC KEY-----x', endpoint: { v4: '162.159.198.1:0', v6: '[2606:4700::1]:0' } }] } }) };
+      },
+      start: async function (l) { calls.push('start ' + l.core + (l.http2 ? ' h2' : '')); return 1080; },
+      check: async function () { if (calls.filter(function (c) { return c.startsWith('start'); }).length < 2) throw new Error('нет ответа'); },
+      startBypass: async function () { calls.push('bypass'); }, stopBypass: async function () { calls.push('stop bypass'); }
+    }, over || {});
+    e.calls = calls;
+    return e;
+  }
+  await atest('WARP: перебор способов и запоминание удачного', async function () {
+    const e = env();
+    const r = await W.connect(e);
+    assert.strictEqual(r.variant, 'h2');
+    assert.strictEqual(e.store.lastOk, 'h2');
+    assert.ok(e.store.masque && e.store.masque.endpoint_v4 === '162.159.198.1');
+    assert.deepStrictEqual(e.calls.filter(function (c) { return c.startsWith('POST') || c.startsWith('PATCH'); }), ['POST /reg', 'PATCH /reg/id1']);
+  });
+  await atest('WARP: регистрация через обход блокировок, если сайт Cloudflare недоступен', async function () {
+    let n = 0;
+    const e = env({ http: async function (req, viaBypass) { n++; if (!viaBypass) throw new Error('нет соединения'); return env().http(req); } });
+    e.check = async function () {};
+    const r = await W.connect(e);
+    assert.strictEqual(r.variant, 'h3');
+    assert.deepStrictEqual(e.calls.filter(function (c) { return /bypass/.test(c); }), ['bypass', 'stop bypass']);
+  });
+  await atest('WARP: регистрация не прошла — понятная ошибка, без перебора', async function () {
+    const e = env({ http: async function () { return { status: 429, body: '{}' }; } });
+    await assert.rejects(W.connect(e), /Cloudflare временно не регистрирует/);
+    assert.ok(!e.calls.some(function (c) { return c.startsWith('start'); }));
+  });
+}
+
+asyncTests().then(function () {
+  console.log((process.exitCode ? 'Есть ошибки. ' : 'Все тесты пройдены. ') + 'Успешно: ' + passed);
+});

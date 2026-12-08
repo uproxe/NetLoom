@@ -123,6 +123,27 @@ get_xray() {   # <шаблон> <папка>
   XRAY_TAG="$(release_asset XTLS/Xray-core "$1" "$d/x.zip")"
   unzip -qo "$d/x.zip" -d "$2"
 }
+# usque — Cloudflare WARP через MASQUE (github.com/Diniboy1123/usque, MIT). Версия закреплена, сверяем checksums.txt
+USQUE_VERSION=4.2.1
+get_usque() {   # <система_архитектура> <папка>
+  local f="usque_${USQUE_VERSION}_$1.zip" d="$STAGE/u-$RANDOM" base="https://github.com/Diniboy1123/usque/releases/download/v$USQUE_VERSION"
+  mkdir -p "$d" "$2"
+  curl -fsSL --retry 5 -o "$d/$f" "$base/$f"
+  curl -fsSL --retry 5 -o "$d/sums.txt" "$base/checksums.txt"
+  local want have
+  want="$(grep " $f\$" "$d/sums.txt" | awk '{print $1}')"
+  have="$( (sha256sum "$d/$f" 2>/dev/null || shasum -a 256 "$d/$f") | awk '{print $1}')"
+  [ -n "$want" ] && [ "$want" = "$have" ] || { echo "Контрольная сумма usque не совпала: $f"; exit 1; }
+  unzip -qo "$d/$f" -d "$2"
+}
+# списки сайтов для «Обхода блокировок»: заблокированные в России и YouTube (runetfreedom, GPL-3.0)
+get_rules() {   # <папка>
+  local RF=https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite
+  mkdir -p "$1"
+  curl -fsSL --retry 5 -o "$1/geosite-ru-blocked.srs" "$RF/geosite-ru-blocked.srs"
+  curl -fsSL --retry 5 -o "$1/geosite-youtube.srs" "$RF/geosite-youtube.srs"
+}
+
 get_singbox() {   # <шаблон> <папка>
   local d="$STAGE/s-$RANDOM"; mkdir -p "$d/u" "$2"
   case "$1" in *zip*) SB_TAG="$(release_asset SagerNet/sing-box "$1" "$d/s.zip")"; unzip -q "$d/s.zip" -d "$d/u" ;;
@@ -132,17 +153,19 @@ get_singbox() {   # <шаблон> <папка>
 
 step "Ядра VPN"
 CORES="$RES/cores"
-rm -rf "$CORES"; mkdir -p "$CORES/xray" "$CORES/sing-box"
+rm -rf "$CORES"; mkdir -p "$CORES/xray" "$CORES/sing-box" "$CORES/warp"
 case "$PLATFORM" in
 win64)
   get_xray 'Xray-windows-64\.zip' "$CORES/xray"
   get_singbox 'sing-box-[0-9.]+-windows-amd64\.zip' "$CORES/sing-box"
-  [ -f "$CORES/sing-box/sing-box.exe" ] && [ -f "$CORES/xray/xray.exe" ] || { echo "Нет ядер VPN"; exit 1; }
+  get_usque windows_amd64 "$CORES/warp"
+  [ -f "$CORES/sing-box/sing-box.exe" ] && [ -f "$CORES/xray/xray.exe" ] && [ -f "$CORES/warp/usque.exe" ] || { echo "Нет ядер VPN"; exit 1; }
   ;;
 linux64)
   get_xray 'Xray-linux-64\.zip' "$CORES/xray"
   get_singbox 'sing-box-[0-9.]+-linux-amd64\.tar\.gz' "$CORES/sing-box"
-  chmod 755 "$CORES/xray/xray" "$CORES/sing-box/sing-box"
+  get_usque linux_amd64 "$CORES/warp"
+  chmod 755 "$CORES/xray/xray" "$CORES/sing-box/sing-box" "$CORES/warp/usque"
   ;;
 mac)
   # по ядру на каждую архитектуру, затем склеить в одно (Universal)
@@ -153,13 +176,18 @@ mac)
   get_singbox 'sing-box-[0-9.]+-darwin-arm64\.tar\.gz' "$STAGE/sa"
   get_singbox 'sing-box-[0-9.]+-darwin-amd64\.tar\.gz' "$STAGE/si"
   "$LIPO" -create "$STAGE/sa/sing-box" "$STAGE/si/sing-box" -output "$CORES/sing-box/sing-box"
+  get_usque darwin_arm64 "$STAGE/ua"
+  get_usque darwin_amd64 "$STAGE/ui"
+  "$LIPO" -create "$STAGE/ua/usque" "$STAGE/ui/usque" -output "$CORES/warp/usque"
   cp "$STAGE/xa/LICENSE" "$CORES/xray/" 2>/dev/null || true
   cp "$STAGE/sa/LICENSE" "$CORES/sing-box/" 2>/dev/null || true
-  chmod 755 "$CORES/xray/xray" "$CORES/sing-box/sing-box"
-  "$LIPO" -info "$CORES/xray/xray" "$CORES/sing-box/sing-box"
+  chmod 755 "$CORES/xray/xray" "$CORES/sing-box/sing-box" "$CORES/warp/usque"
+  "$LIPO" -info "$CORES/xray/xray" "$CORES/sing-box/sing-box" "$CORES/warp/usque"
   ;;
 esac
-echo "    Xray-core $XRAY_TAG, sing-box $SB_TAG"
+get_rules "$CORES/rules"
+ls -la "$CORES/rules"
+echo "    Xray-core $XRAY_TAG, sing-box $SB_TAG, usque $USQUE_VERSION"
 
 # ───────── Фильтры ─────────
 step "Списки фильтров"
@@ -191,6 +219,8 @@ NetLoom $VER использует:
 - движок Gecko ESR $ENGINE_VER (Mozilla), MPL-2.0 — https://www.mozilla.org/MPL/2.0/
 - Xray-core $XRAY_TAG, MPL-2.0 — https://github.com/XTLS/Xray-core
 - sing-box $SB_TAG, GPL-3.0-or-later — https://github.com/SagerNet/sing-box
+- usque $USQUE_VERSION (Cloudflare WARP через MASQUE), MIT — https://github.com/Diniboy1123/usque
+- списки сайтов для обхода блокировок runetfreedom, GPL-3.0 — https://github.com/runetfreedom/russia-v2ray-rules-dat
 - списки фильтров EasyList, EasyPrivacy, RU AdList, AdGuard Base/Russian/Tracking Protection — лицензии в заголовках списков
 - списки опасных сайтов malware-filter (URLhaus от abuse.ch, фишинг, нежелательные программы), CC0/CC BY-SA
 Исходный код NetLoom: https://github.com/uproxe/NetLoom

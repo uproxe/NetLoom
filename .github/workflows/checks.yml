@@ -70,6 +70,8 @@ jobs:
           cp -a "$RUNNER_TEMP/eng/netloom" app
           bash tools/apply-ui.sh app
           bash tools/ui-preview.sh app out/desktop
+      - name: VPN без своего сервера — WARP и обход блокировок
+        run: bash tools/vpn-test.sh app out/desktop
       - name: Скорость
         env:
           COMPARE: ${{ inputs.compare }}
@@ -146,6 +148,7 @@ jobs:
           cp art/desktop/desktop/*.png p/desktop/ 2>/dev/null || true
           cp art/android/android/*.png p/android/ 2>/dev/null || true
           PERF="$(cat art/desktop/perf/perf.md 2>/dev/null || echo 'замер не выполнен')"
+          VPN="$(cat art/desktop/desktop/result.txt 2>/dev/null || echo 'проверка не выполнена')"
           {
             echo "# Проверка NetLoom"
             echo
@@ -154,6 +157,12 @@ jobs:
             echo "## Скорость (8 сайтов, Linux, одинаковые условия)"
             echo
             echo "$PERF"
+            echo
+            echo "## VPN без своего сервера"
+            echo
+            echo '```'
+            echo "$VPN"
+            echo '```'
             echo
             echo "## Компьютер"
             echo

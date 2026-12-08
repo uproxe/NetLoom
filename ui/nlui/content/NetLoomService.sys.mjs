@@ -49,6 +49,7 @@ const DEFAULTS = {
   servers: [], // [{id, name, link, proto, address, port, sub}]
   subs: [], // [{id, url, name, info, updated, error}]
   activeServerId: null,
+  warp: {}, // учётные записи Cloudflare WARP: {masque, wg, lastOk}
 };
 
 const RU_SUFFIXES = new Set([
@@ -113,6 +114,21 @@ async function httpGet(url, { userAgent } = {}) {
   return { text: await r.text(), headers: r.headers };
 }
 
+/** Запрос с методом, заголовками и сроком ожидания: { status, body } (для регистрации WARP) */
+async function httpRequest({ url, method = "GET", headers = {}, body = "" }, timeoutMs = 15000) {
+  const doFetch = globalThis.fetch || Services.appShell.hiddenDOMWindow.fetch.bind(Services.appShell.hiddenDOMWindow);
+  const ctl = new AbortController();
+  const timer = lazy.setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await doFetch(url, { method, headers, body: body || undefined, cache: "no-store", credentials: "omit", signal: ctl.signal });
+    return { status: r.status, body: await r.text() };
+  } catch (e) {
+    throw new Error(ctl.signal.aborted ? "нет ответа" : "нет соединения");
+  } finally {
+    lazy.clearTimeout(timer);
+  }
+}
+
 /** Время TCP-соединения в мс или -1 */
 function tcpPing(host, port, timeoutMs = 4000) {
   return new Promise(resolve => {
@@ -161,8 +177,12 @@ function freePort() {
 const lib = {};
 Services.scriptloader.loadSubScript("chrome://netloom/content/lib/filters.js", lib);
 Services.scriptloader.loadSubScript("chrome://netloom/content/lib/links.js", lib);
+lib.crypto = globalThis.crypto;
+Services.scriptloader.loadSubScript("chrome://netloom/content/lib/warp.js", lib);
 const NCFilters = lib.NCFilters || globalThis.NCFilters;
 const NCLinks = lib.NCLinks || globalThis.NCLinks;
+const NCWarp = lib.NCWarp || globalThis.NCWarp;
+const WARP_API_HOST = "api.cloudflareclient.com";
 
 const CP = Ci.nsIContentPolicy;
 const TYPE_NAMES = new Map();
@@ -185,7 +205,9 @@ export const NetLoom = {
   securityBypass: new Set(), // сайты, которые пользователь открыл «всё равно» (до перезапуска)
   engineStats: null,
   sheetURI: null,
-  vpn: { status: "off", error: "", port: 0, user: "", pass: "", gen: 0 },
+  // note — что сейчас делаем при подключении, detail — способ WARP; probe и bypass — временные маршруты
+  // для проверки WARP и для регистрации через «обход блокировок»
+  vpn: { status: "off", error: "", port: 0, user: "", pass: "", gen: 0, note: "", detail: "", probe: null, bypass: null, trying: false },
   pings: {},
   core: null,
   coreLog: [],
@@ -201,8 +223,14 @@ export const NetLoom = {
     return Services.dirsvc.get("GreD", Ci.nsIFile).path;
   },
   corePath(core) {
-    const exe = core + (lazy.AppConstants.platform === "win" ? ".exe" : "");
+    // WARP (MASQUE) — ядро usque
+    const name = core === "warp" ? "usque" : core;
+    const exe = name + (lazy.AppConstants.platform === "win" ? ".exe" : "");
     return PathUtils.join(this.installDir, "cores", core, exe);
+  },
+  // списки сайтов для «Обхода блокировок»
+  get rulesDir() {
+    return PathUtils.join(this.installDir, "cores", "rules");
   },
 
   init() {
@@ -366,6 +394,7 @@ export const NetLoom = {
           } catch (e) {}
         }
       }
+      await this.updateDpiLists(force);
       if (changed) await this.loadFilters();
       if (securityChanged) await this.loadSecurity();
       if (changed || securityChanged) this.notify();
@@ -488,9 +517,15 @@ export const NetLoom = {
     const uri = channel.URI;
     if (!uri || !/^(https?|wss?)$/.test(uri.scheme)) return defaultProxy;
     const host = uri.asciiHost.toLowerCase();
-    if (this.routeFor(host) === "direct") return null;
     const pps = Cc["@mozilla.org/network/protocol-proxy-service;1"].getService(Ci.nsIProtocolProxyService);
     const RESOLVE = Ci.nsIProxyInfo.TRANSPARENT_PROXY_RESOLVES_HOST;
+    // служебные запросы при подключении WARP: проверка — через проверяемое ядро,
+    // регистрация — через временный «обход блокировок»
+    const li0 = channel.loadInfo;
+    const system = li0 && !li0.browsingContextID && li0.triggeringPrincipal?.isSystemPrincipal;
+    const via = system && ((this.vpn.probe && uri.spec === this.vpn.probe.url && this.vpn.probe) || (this.vpn.bypass && host === WARP_API_HOST && this.vpn.bypass));
+    if (via) return pps.newProxyInfoWithAuth("socks", "127.0.0.1", via.port, via.user, via.pass, "", "", RESOLVE, 5, null);
+    if (this.routeFor(host) === "direct") return null;
     if (this.vpn.status === "connected" && this.vpn.port) {
       return pps.newProxyInfoWithAuth("socks", "127.0.0.1", this.vpn.port, this.vpn.user, this.vpn.pass, "", "", RESOLVE, 5, null);
     }
@@ -505,7 +540,14 @@ export const NetLoom = {
 
   // ═════════ VPN: ядро ═════════
   activeServer() {
-    return this.settings.servers.find(s => s.id === this.settings.activeServerId) || null;
+    const id = this.settings.activeServerId;
+    return NCWarp.BUILTIN[id] || this.settings.servers.find(s => s.id === id) || null;
+  },
+
+  /** Строка для интерфейса: что сейчас происходит при подключении */
+  setVpnNote(note) {
+    this.vpn.note = note;
+    this.notify();
   },
 
   setVpnStatus(status, error = "") {
@@ -525,7 +567,9 @@ export const NetLoom = {
   async vpnConnect() {
     const gen = ++this.vpn.gen;
     const srv = this.activeServer();
-    if (!srv) return this.setVpnStatus("error", "Добавьте сервер: ссылку vless://… или подписку");
+    if (!srv) return this.setVpnStatus("error", "Добавьте сервер: ссылку vless://… или подписку, или выберите Cloudflare WARP");
+    Object.assign(this.vpn, { note: "", detail: "", probe: null, bypass: null });
+    if (srv.builtin) return this.vpnConnectBuiltin(srv, gen);
     let parsed;
     try { parsed = NCLinks.parseLink(srv.link); } catch (e) { return this.setVpnStatus("error", e.message); }
     this.setVpnStatus("connecting");
@@ -544,28 +588,158 @@ export const NetLoom = {
 
   async vpnDisconnect() {
     this.vpn.gen++;
-    this.vpn.port = 0;
+    Object.assign(this.vpn, { port: 0, note: "", detail: "", probe: null, bypass: null });
     await this.stopCore();
     this.setVpnStatus("off");
   },
 
-  async startCore(core, config) {
+  /** Встроенные «серверы»: Cloudflare WARP и «Обход блокировок» */
+  async vpnConnectBuiltin(srv, gen) {
+    this.setVpnStatus("connecting");
+    try {
+      let port, creds;
+      if (srv.kind === "dpi") {
+        creds = { user: randomHex(8), pass: randomHex(16) };
+        port = await this.startCore("sing-box", NCWarp.dpiConfig(creds, await this.dpiRulesDir()));
+      } else {
+        this.vpn.trying = true;
+        let r;
+        try { r = await NCWarp.connect(this.warpEnv(gen)); } finally { this.vpn.trying = false; }
+        ({ port, creds } = r);
+        this.vpn.detail = NCWarp.TITLES[r.variant];
+        // ядро упало, пока шла проверка последнего способа
+        if (!this.core) throw new Error("Ядро WARP остановилось: " + ((this.coreTail || []).slice(-1)[0] || ""));
+      }
+      if (gen !== this.vpn.gen) return;
+      Object.assign(this.vpn, { port, user: creds.user, pass: creds.pass, note: "" });
+      this.setVpnStatus("connected");
+    } catch (e) {
+      if (gen !== this.vpn.gen) return;
+      Object.assign(this.vpn, { port: 0, note: "" });
+      await this.stopCore();
+      this.setVpnStatus("error", e.message);
+    }
+  },
+
+  /** Папка со списками для «Обхода блокировок»: свежие из профиля или из установки */
+  async dpiRulesDir() {
+    for (const dir of [PathUtils.join(this.dataDir, "rules"), this.rulesDir]) {
+      const all = await Promise.all(Object.values(NCWarp.DPI_LISTS).map(f => IOUtils.exists(PathUtils.join(dir, f))));
+      if (all.every(Boolean)) return dir;
+    }
+    return "";
+  },
+
+  /** Списки заблокированных сайтов обновляются у runetfreedom каждые 6 часов — берём раз в сутки */
+  async updateDpiLists(force) {
+    const dir = PathUtils.join(this.dataDir, "rules");
+    const base = "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/";
+    await IOUtils.makeDirectory(dir, { ignoreExisting: true });
+    const doFetch = globalThis.fetch || Services.appShell.hiddenDOMWindow.fetch.bind(Services.appShell.hiddenDOMWindow);
+    for (const f of Object.values(NCWarp.DPI_LISTS)) {
+      const path = PathUtils.join(dir, f);
+      try {
+        const st = await IOUtils.stat(path);
+        if (!force && Date.now() - st.lastModified < DAY) continue;
+      } catch (e) {}
+      try {
+        const r = await doFetch(base + f, { cache: "no-store", credentials: "omit" });
+        const data = new Uint8Array(await r.arrayBuffer());
+        // файл sing-box начинается с «SRS»
+        if (r.ok && data.length > 100 && data[0] === 0x53 && data[1] === 0x52 && data[2] === 0x53) {
+          await IOUtils.write(path, data, { tmpPath: path + ".tmp" });
+        }
+      } catch (e) {}
+    }
+  },
+
+  /** Функции браузера для общего кода WARP (lib/warp.js) */
+  warpEnv(gen) {
+    const store = (this.settings.warp ||= {});
+    return {
+      store,
+      save: () => this.save(),
+      note: text => this.setVpnNote(text),
+      cancelled: () => gen !== this.vpn.gen,
+      creds: () => ({ user: randomHex(8), pass: randomHex(16) }),
+      start: l => this.startCore(l.core, l.config, { http2: l.http2, creds: l.creds }),
+      check: async (port, creds) => {
+        const probe = { url: NCWarp.TRACE_URL + "?nl=" + randomHex(6), port, user: creds.user, pass: creds.pass };
+        this.vpn.probe = probe;
+        try {
+          const r = await httpRequest({ url: probe.url }, 12000);
+          if (!NCWarp.traceOk(r.body)) throw new Error(r.status === 200 ? "трафик идёт не через WARP" : "Cloudflare ответил " + r.status);
+        } catch (e) {
+          const last = (this.coreTail || []).slice(-1)[0];
+          throw new Error(e.message + (last ? " (" + last.slice(0, 160) + ")" : ""));
+        } finally {
+          if (this.vpn.probe === probe) this.vpn.probe = null;
+        }
+      },
+      http: req => httpRequest(req),
+      startBypass: async () => {
+        const creds = { user: randomHex(8), pass: randomHex(16) };
+        const port = await this.startCore("sing-box", NCWarp.dpiConfig(creds, await this.dpiRulesDir()));
+        this.vpn.bypass = { port, user: creds.user, pass: creds.pass };
+      },
+      stopBypass: async () => {
+        this.vpn.bypass = null;
+        await this.stopCore();
+      },
+    };
+  },
+
+  get builtins() {
+    return NCWarp.BUILTIN;
+  },
+  get warpTerms() {
+    return NCWarp.TERMS;
+  },
+
+  /** Новая регистрация WARP при следующем подключении */
+  resetWarp() {
+    this.settings.warp = {};
+    this.save();
+    this.notify();
+  },
+
+  async startCore(core, config, opts = {}) {
     await this.stopCore();
     const exe = this.corePath(core);
     if (!(await IOUtils.exists(exe))) throw new Error("Не найдено ядро VPN (cores\\" + core + ")");
     const port = freePort();
-    if (core === "sing-box") config.inbounds[0].listen_port = port;
-    else config.inbounds[0].port = port;
+    let args, stdin = null, tmp = null;
+    if (core === "warp") {
+      // usque читает учётную запись WARP из файла: пишем его в профиль и удаляем сразу после запуска
+      tmp = PathUtils.join(this.dataDir, "warp-" + randomHex(6) + ".json");
+      await IOUtils.writeJSON(tmp, config);
+      const creds = opts.creds || {};
+      args = ["-c", tmp, "socks", "-b", "127.0.0.1", "-p", String(port), "-u", creds.user, "-w", creds.pass];
+      if (opts.http2) args.push("--http2");
+    } else {
+      if (core === "sing-box") config.inbounds[0].listen_port = port;
+      else config.inbounds[0].port = port;
+      args = core === "sing-box" ? ["run", "-c", "stdin"] : ["run", "-config", "stdin:"];
+      // конфигурация передаётся через stdin — ключи не попадают на диск
+      stdin = JSON.stringify(config);
+    }
+    try {
+      return await this.runCore(exe, args, stdin, port);
+    } finally {
+      if (tmp) IOUtils.remove(tmp).catch(() => {});
+    }
+  },
+
+  async runCore(exe, args, stdin, port) {
     const proc = await lazy.Subprocess.call({
       command: exe,
-      arguments: core === "sing-box" ? ["run", "-c", "stdin"] : ["run", "-config", "stdin:"],
+      arguments: args,
       workdir: PathUtils.parent(exe),
       stderr: "stdout",
     });
     this.core = proc;
     this.coreTail = [];
-    // конфигурация передаётся через stdin — ключи не попадают на диск
-    await proc.stdin.write(JSON.stringify(config));
+    if (stdin !== null) await proc.stdin.write(stdin);
     await proc.stdin.close();
     (async () => {
       let chunk, rest = "";
@@ -581,6 +755,8 @@ export const NetLoom = {
     proc.wait().then(({ exitCode }) => {
       if (this.core !== proc) return;
       this.core = null;
+      // пока WARP перебирает способы, упавшее ядро — это просто неудачная попытка
+      if (this.vpn.trying) return;
       if (this.vpn.status === "connected" || this.vpn.status === "connecting") {
         const last = (this.coreTail || []).slice(-1)[0] || "код " + exitCode;
         this.vpn.port = 0;

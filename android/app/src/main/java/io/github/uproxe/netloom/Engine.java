@@ -13,6 +13,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -245,7 +246,10 @@ final class Engine implements WebExtension.MessageDelegate, WebExtension.PortDel
     final JSONObject r = new JSONObject();
     switch (cmd) {
       case "start":
-        r.put("port", cores.start(m.getString("core"), m.getJSONObject("config")));
+        r.put("port", cores.start(m.getString("core"), m.getJSONObject("config"), m));
+        return r;
+      case "rulesdir":
+        r.put("dir", rulesDir());
         return r;
       case "stop":
         cores.stop();
@@ -289,6 +293,42 @@ final class Engine implements WebExtension.MessageDelegate, WebExtension.PortDel
         }
       default:
         throw new Exception("Неизвестная команда " + cmd);
+    }
+  }
+
+  /**
+   * Списки сайтов для «Обхода блокировок» лежат в приложении (assets/rules); ядру нужен обычный файл —
+   * копируем при первом запуске и после обновления приложения. Пустая строка — списков нет.
+   */
+  private String rulesDir() {
+    try {
+      final File dir = new File(context.getFilesDir(), "rules");
+      final String[] names = context.getAssets().list("rules");
+      if (names == null || names.length == 0) return "";
+      final long stamp = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).lastUpdateTime;
+      final File mark = new File(dir, ".stamp");
+      final String want = String.valueOf(stamp);
+      boolean fresh = false;
+      try {
+        fresh = want.equals(new String(java.nio.file.Files.readAllBytes(mark.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+      } catch (Exception ignored) {
+        // ещё не копировали
+      }
+      if (!fresh) {
+        dir.mkdirs();
+        for (String n : names) {
+          try (java.io.InputStream in = context.getAssets().open("rules/" + n);
+              java.io.OutputStream out = new java.io.FileOutputStream(new File(dir, n))) {
+            final byte[] buf = new byte[65536];
+            int k;
+            while ((k = in.read(buf)) != -1) out.write(buf, 0, k);
+          }
+        }
+        java.nio.file.Files.write(mark.toPath(), want.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      }
+      return dir.getAbsolutePath();
+    } catch (Exception e) {
+      return "";
     }
   }
 

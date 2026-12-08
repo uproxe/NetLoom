@@ -173,7 +173,19 @@ function renderVpn() {
 
   const sl = $("serverList");
   sl.textContent = "";
-  if (!s.servers.length) sl.append(el("div", { class: "empty", text: "Серверов пока нет" }));
+  // без своего сервера: Cloudflare WARP и «Обход блокировок»
+  for (const b of Object.values(NetLoom.builtins)) {
+    sl.append(el("div", { class: "item" + (b.id === s.activeServerId ? " active" : "") }, [
+      el("span", { class: "tag", text: b.proto }),
+      el("span", { class: "name", text: b.name }),
+      el("span", { class: "muted", text: b.info }),
+      b.id === s.activeServerId ? null : el("button", { class: "btn", text: "Выбрать", onclick: () => NetLoom.selectServer(b.id) }),
+      b.id === "builtin:warp" && s.warp && (s.warp.masque || s.warp.wg)
+        ? el("button", { class: "btn", text: "Новая регистрация", title: "При следующем подключении WARP зарегистрирует устройство заново", onclick: () => NetLoom.resetWarp() })
+        : null,
+    ]));
+  }
+  if (!s.servers.length) sl.append(el("div", { class: "empty", text: "Своих серверов пока нет" }));
   for (const srv of s.servers) {
     const sub = srv.sub ? s.subs.find(x => x.id === srv.sub) : null;
     const ping = NetLoom.pings[srv.id];

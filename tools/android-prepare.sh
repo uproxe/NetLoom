@@ -11,7 +11,7 @@ step() { echo; echo "==> $*"; }
 
 step "Общие библиотеки (те же, что на компьютере)"
 mkdir -p "$EXT/lib" "$EXT/filters"
-cp "$ROOT/ui/nlui/content/lib/filters.js" "$ROOT/ui/nlui/content/lib/links.js" "$EXT/lib/"
+cp "$ROOT/ui/nlui/content/lib/filters.js" "$ROOT/ui/nlui/content/lib/links.js" "$ROOT/ui/nlui/content/lib/warp.js" "$EXT/lib/"
 cp "$ROOT/ui/nlui/content/lib/netloom-rules.txt" "$EXT/filters/netloom-rules.txt"
 
 step "Списки фильтров"
@@ -68,7 +68,27 @@ if SB_TAG="$(release_asset SagerNet/sing-box "$SP" "$TMP/sb.tgz")"; then
   mkdir -p "$TMP/sb"; tar -xzf "$TMP/sb.tgz" -C "$TMP/sb"
   cp "$TMP"/sb/*/sing-box "$LIBS/libsingbox.so"
 else optional sing-box; fi
+# usque — Cloudflare WARP через MASQUE (github.com/Diniboy1123/usque, MIT); версия как в tools/package.sh
+USQUE_VERSION="$(sed -n 's/^USQUE_VERSION=//p' "$ROOT/tools/package.sh")"
+case "$ABI" in arm64-v8a) UQ=android_arm64 ;; x86_64) UQ=linux_amd64 ;; esac
+UF="usque_${USQUE_VERSION}_$UQ.zip"
+UB="https://github.com/Diniboy1123/usque/releases/download/v$USQUE_VERSION"
+if curl -fsSL --retry 5 -o "$TMP/$UF" "$UB/$UF" && curl -fsSL --retry 5 -o "$TMP/usums.txt" "$UB/checksums.txt"; then
+  want="$(grep " $UF\$" "$TMP/usums.txt" | awk '{print $1}')"
+  have="$(sha256sum "$TMP/$UF" | awk '{print $1}')"
+  [ -n "$want" ] && [ "$want" = "$have" ] || { echo "Контрольная сумма usque не совпала: $UF"; exit 1; }
+  unzip -qo "$TMP/$UF" -d "$TMP/usque"
+  cp "$TMP/usque/usque" "$LIBS/libwarp.so"
+else optional usque; fi
 chmod 755 "$LIBS"/*.so 2>/dev/null || true
 file "$LIBS"/*.so 2>/dev/null || true
-echo "    Xray-core ${XRAY_TAG:-—}, sing-box ${SB_TAG:-—}"
+echo "    Xray-core ${XRAY_TAG:-—}, sing-box ${SB_TAG:-—}, usque $USQUE_VERSION"
+
+step "Списки сайтов для «Обхода блокировок» (runetfreedom)"
+RULES="$APP/assets/rules"; rm -rf "$RULES"; mkdir -p "$RULES"
+RF=https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite
+for f in geosite-ru-blocked.srs geosite-youtube.srs; do
+  curl -fsSL --retry 5 -o "$RULES/$f" "$RF/$f" || { echo "    $f не скачан — обход будет резать весь HTTPS"; rm -rf "$RULES"; break; }
+done
+ls -la "$RULES" 2>/dev/null || true
 rm -rf "$TMP"

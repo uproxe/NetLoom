@@ -17,10 +17,11 @@ import java.util.ArrayDeque;
 import org.json.JSONObject;
 
 /**
- * Ядра VPN: Xray-core и sing-box. Это обычные программы, они лежат внутри приложения
- * как lib*.so (так Android разрешает их запускать). Конфигурация передаётся через stdin —
- * ключи серверов не попадают на диск. Наружу ядро открывает только SOCKS5 на 127.0.0.1
- * с одноразовым логином и паролем.
+ * Ядра VPN: Xray-core, sing-box и usque (Cloudflare WARP через MASQUE). Это обычные программы,
+ * они лежат внутри приложения как lib*.so (так Android разрешает их запускать). Конфигурация
+ * Xray и sing-box передаётся через stdin — ключи серверов не попадают на диск; usque читает
+ * учётную запись WARP из файла, который удаляется сразу после запуска. Наружу ядро открывает
+ * только SOCKS5 на 127.0.0.1 с одноразовым логином и паролем.
  */
 final class Cores {
   interface ExitListener {
@@ -42,25 +43,48 @@ final class Cores {
 
   private File binary(String core) {
     final String dir = context.getApplicationInfo().nativeLibraryDir;
-    return new File(dir, "sing-box".equals(core) ? "libsingbox.so" : "libxray.so");
+    return new File(dir, "sing-box".equals(core) ? "libsingbox.so" : "warp".equals(core) ? "libwarp.so" : "libxray.so");
   }
 
-  /** Запускает ядро и ждёт, пока оно начнёт принимать подключения. Возвращает порт. */
-  synchronized int start(String core, JSONObject config) throws Exception {
+  /**
+   * Запускает ядро и ждёт, пока оно начнёт принимать подключения. Возвращает порт.
+   * opts — для WARP (usque): user, pass (локальный SOCKS5) и http2.
+   */
+  synchronized int start(String core, JSONObject config, JSONObject opts) throws Exception {
     stop();
     final File exe = binary(core);
     if (!exe.exists()) throw new Exception("Нет ядра VPN " + core + " в этой сборке");
     final int port = freePort();
-    final JSONObject inbound = config.getJSONArray("inbounds").getJSONObject(0);
-    if ("sing-box".equals(core)) inbound.put("listen_port", port);
-    else inbound.put("port", port);
-
     final File work = new File(context.getFilesDir(), "core");
     work.mkdirs();
-    final ProcessBuilder pb =
-        "sing-box".equals(core)
-            ? new ProcessBuilder(exe.getAbsolutePath(), "run", "-c", "stdin", "-D", work.getAbsolutePath())
-            : new ProcessBuilder(exe.getAbsolutePath(), "run", "-config", "stdin:");
+    File tmp = null;
+    final ProcessBuilder pb;
+    if ("warp".equals(core)) {
+      tmp = new File(work, "warp-" + port + ".json");
+      try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+        out.write(config.toString().getBytes(StandardCharsets.UTF_8));
+      }
+      final java.util.List<String> cmd = new java.util.ArrayList<>(java.util.Arrays.asList(
+          exe.getAbsolutePath(), "-c", tmp.getAbsolutePath(), "socks", "-b", "127.0.0.1", "-p", String.valueOf(port),
+          "-u", opts.getString("user"), "-w", opts.getString("pass")));
+      if (opts.optBoolean("http2")) cmd.add("--http2");
+      pb = new ProcessBuilder(cmd);
+    } else {
+      final JSONObject inbound = config.getJSONArray("inbounds").getJSONObject(0);
+      if ("sing-box".equals(core)) inbound.put("listen_port", port);
+      else inbound.put("port", port);
+      pb = "sing-box".equals(core)
+          ? new ProcessBuilder(exe.getAbsolutePath(), "run", "-c", "stdin", "-D", work.getAbsolutePath())
+          : new ProcessBuilder(exe.getAbsolutePath(), "run", "-config", "stdin:");
+    }
+    try {
+      return launch(pb, work, "warp".equals(core) ? null : config.toString(), port);
+    } finally {
+      if (tmp != null) tmp.delete();
+    }
+  }
+
+  private int launch(ProcessBuilder pb, File work, String stdin, int port) throws Exception {
     pb.directory(work);
     pb.redirectErrorStream(true);
     pb.environment().put("XRAY_LOCATION_ASSET", work.getAbsolutePath());
@@ -71,7 +95,7 @@ final class Cores {
     }
 
     try (OutputStream in = p.getOutputStream()) {
-      in.write(config.toString().getBytes(StandardCharsets.UTF_8));
+      if (stdin != null) in.write(stdin.getBytes(StandardCharsets.UTF_8));
     }
 
     final Thread reader =

@@ -42,15 +42,43 @@ async function render() {
   const st = S.vpn ? (STATUS[S.vpnStatus] || STATUS.off) : STATUS.off;
   $('vpnDot').className = 'dot ' + st[1];
   let text = st[0];
-  if (S.vpn && S.vpnStatus === 'connected' && S.activeServerName) text += ' — ' + S.activeServerName;
+  if (S.vpn && S.vpnStatus === 'connected' && S.activeServerName) text += ' — ' + S.activeServerName + (S.vpnDetail ? ' · ' + S.vpnDetail : '');
+  if (S.vpn && S.vpnStatus === 'connecting' && S.vpnNote) text = S.vpnNote;
   if (S.vpn && S.vpnStatus === 'error' && S.vpnError) text = S.vpnError;
   $('vpnStatus').textContent = text;
 
-  // серверы
+  // серверы: сначала без своего сервера — Cloudflare WARP и «Обход блокировок»
   const box = $('servers');
   box.textContent = '';
+  for (const b of S.builtins) {
+    const radio = el('input', { type: 'radio', name: 'srv' });
+    radio.checked = b.id === S.activeServerId;
+    radio.addEventListener('change', function () { send('selectServer', { id: b.id }).then(render); });
+    box.append(el('label', { cls: 'row' }, [
+      radio,
+      el('div', { cls: 'grow' }, [
+        el('div', {}, [document.createTextNode(b.name), el('span', { cls: 'tag', text: b.proto })]),
+        el('div', { cls: 'sub', text: b.info })
+      ])
+    ]));
+  }
+  if (S.activeServerId === 'builtin:warp') {
+    const hint = el('div', { cls: 'row' }, [el('div', { cls: 'grow sub' }, [
+      document.createTextNode('Подключаясь, вы принимаете '),
+      el('a', { href: S.warpTerms, target: '_blank', text: 'условия Cloudflare' }),
+      document.createTextNode('. Сайты видят российский адрес: ChatGPT, Spotify и другие закрытые для России сервисы так не откроются.')
+    ])]);
+    if (S.warpRegistered) hint.append(el('button', { text: 'Новая регистрация', onclick: function () {
+      if (confirm('При следующем подключении WARP зарегистрирует устройство заново. Продолжить?')) send('resetWarp').then(render);
+    } }));
+    box.append(hint);
+  }
+  if (S.activeServerId === 'builtin:dpi') {
+    box.append(el('div', { cls: 'row' }, [el('div', { cls: 'grow sub', text:
+      'Соединения идут напрямую, но начало защищённого соединения с заблокированными сайтами режется на части, чтобы фильтр провайдера не узнал адрес. Не помогает, если сайт заблокирован по IP.' })]));
+  }
   if (!S.servers.length) {
-    box.append(el('div', { cls: 'row' }, [el('div', { cls: 'grow muted small', text: 'Серверов пока нет. Добавьте ссылку на сервер или подписку ниже.' })]));
+    box.append(el('div', { cls: 'row' }, [el('div', { cls: 'grow muted small', text: 'Своих серверов пока нет. Добавьте ссылку на сервер или подписку ниже.' })]));
   }
   for (const s of S.servers) {
     const ping = S.pings[s.id];

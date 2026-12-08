@@ -33,8 +33,10 @@ const DEFAULTS = {
   allowlist: [],      // сайты без блокировки рекламы
   servers: [],        // [{id, name, link, proto, address, port, sub}]
   subs: [],           // [{id, url, name, info, updated, error}]
-  activeServerId: null
+  activeServerId: null,
+  warp: {}            // учётные записи Cloudflare WARP: {masque, wg, lastOk}
 };
+const WARP_API_HOST = 'api.cloudflareclient.com';
 
 const RU_SET = new Set(['ru', 'su', 'xn--p1ai', 'xn--p1acf', 'xn--80adxhks', 'xn--d1acj3b', 'xn--80asehdb',
   'xn--c1avg', 'xn--80aswg', 'moscow', 'tatar', 'vk.com', 'vk.me', 'vkuser.net', 'userapi.com',
@@ -51,7 +53,10 @@ const state = {
   blocked: new Map(),
   blockedTotal: 0,
   cosmeticCache: new Map(),
-  vpn: { status: 'off', error: '', port: 0, user: '', pass: '', serverId: null, gen: 0 },
+  // note — что сейчас делаем при подключении, detail — способ WARP; probe и bypass — временные маршруты
+  // для проверки WARP и для регистрации через «обход блокировок»; trying — WARP перебирает способы
+  vpn: { status: 'off', error: '', port: 0, user: '', pass: '', serverId: null, gen: 0,
+    note: '', detail: '', probe: null, bypass: null, trying: false },
   pings: {},
   listsUpdating: false
 };
@@ -312,7 +317,7 @@ function notifyApp(event, data) {
 function onNativeMessage(m) {
   if (!m) return;
   if (m.event) {
-    if (m.event === 'core-exit' && (state.vpn.status === 'connected' || state.vpn.status === 'connecting')) {
+    if (m.event === 'core-exit' && !state.vpn.trying && (state.vpn.status === 'connected' || state.vpn.status === 'connecting')) {
       state.vpn.port = 0;
       setVpnStatus('error', 'Ядро VPN остановилось' + (m.log ? ': ' + lastLine(m.log) : ''));
     } else if (m.event === 'toggle-vpn') {
@@ -336,12 +341,18 @@ function lastLine(s) {
 
 // ───────────────────────── VPN ─────────────────────────
 function activeServer() {
-  return settings.servers.find(function (s) { return s.id === settings.activeServerId; }) || null;
+  const id = settings.activeServerId;
+  return NCWarp.BUILTIN[id] || settings.servers.find(function (s) { return s.id === id; }) || null;
 }
 
 function pushState() {
   const srv = activeServer();
   notifyApp('state', { vpn: settings.vpn, status: state.vpn.status, error: state.vpn.error, server: srv ? srv.name : '' });
+}
+
+function setVpnNote(note) {
+  state.vpn.note = note;
+  browser.runtime.sendMessage({ type: 'stateChanged' }).catch(function () {});
 }
 
 function setVpnStatus(status, error) {
@@ -359,7 +370,9 @@ function setVpnStatus(status, error) {
 async function vpnConnect() {
   const gen = ++state.vpn.gen;
   const srv = activeServer();
-  if (!srv) { setVpnStatus('error', 'Добавьте сервер: ссылку vless://… или подписку'); return; }
+  if (!srv) { setVpnStatus('error', 'Добавьте сервер: ссылку vless://… или подписку, или выберите Cloudflare WARP'); return; }
+  Object.assign(state.vpn, { note: '', detail: '', probe: null, bypass: null });
+  if (srv.builtin) return vpnConnectBuiltin(srv, gen);
   let built;
   const creds = { user: randomToken(8), pass: randomToken(16) };
   try { built = NCLinks.buildConfig(NCLinks.parseLink(srv.link), creds); } catch (e) { setVpnStatus('error', e.message); return; }
@@ -379,9 +392,93 @@ async function vpnConnect() {
   }
 }
 
+// ───────── без своего сервера: Cloudflare WARP и «Обход блокировок» (общий код — lib/warp.js) ─────────
+async function vpnConnectBuiltin(srv, gen) {
+  setVpnStatus('connecting');
+  try {
+    let port, creds;
+    if (srv.kind === 'dpi') {
+      creds = { user: randomToken(8), pass: randomToken(16) };
+      port = (await nativeCall('start', { core: 'sing-box', config: NCWarp.dpiConfig(creds, await dpiRulesDir()) }, 25000)).port;
+    } else {
+      state.vpn.trying = true;
+      let r;
+      try { r = await NCWarp.connect(warpEnv(gen)); } finally { state.vpn.trying = false; }
+      port = r.port; creds = r.creds;
+      state.vpn.detail = NCWarp.TITLES[r.variant];
+    }
+    if (gen !== state.vpn.gen) return;
+    Object.assign(state.vpn, { port: port, user: creds.user, pass: creds.pass, serverId: srv.id, note: '' });
+    setVpnStatus('connected');
+  } catch (e) {
+    if (gen !== state.vpn.gen) return;
+    Object.assign(state.vpn, { port: 0, note: '' });
+    try { await nativeCall('stop', {}, 5000); } catch (e2) { /* уже остановлено */ }
+    setVpnStatus('error', e.message);
+  }
+}
+
+let rulesDirCache = null;
+async function dpiRulesDir() {
+  if (rulesDirCache === null) {
+    try { rulesDirCache = (await nativeCall('rulesdir', {}, 10000)).dir || ''; } catch (e) { rulesDirCache = ''; }
+  }
+  return rulesDirCache;
+}
+
+/** Запрос с методом, заголовками и сроком ожидания: { status, body } */
+async function httpRequest(req, timeoutMs) {
+  const ctl = new AbortController();
+  const timer = setTimeout(function () { ctl.abort(); }, timeoutMs || 15000);
+  try {
+    const r = await fetch(req.url, { method: req.method || 'GET', headers: req.headers || {}, body: req.body || undefined,
+      cache: 'no-store', credentials: 'omit', signal: ctl.signal });
+    return { status: r.status, body: await r.text() };
+  } catch (e) {
+    throw new Error(ctl.signal.aborted ? 'нет ответа' : 'нет соединения');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function warpEnv(gen) {
+  if (!settings.warp) settings.warp = {};
+  return {
+    store: settings.warp,
+    save: function () { saveSettings(); },
+    note: setVpnNote,
+    cancelled: function () { return gen !== state.vpn.gen; },
+    creds: function () { return { user: randomToken(8), pass: randomToken(16) }; },
+    start: async function (l) {
+      const r = await nativeCall('start', { core: l.core, config: l.config, user: l.creds.user, pass: l.creds.pass, http2: !!l.http2 }, 25000);
+      return r.port;
+    },
+    check: async function (port, creds) {
+      const probe = { url: NCWarp.TRACE_URL + '?nl=' + randomToken(6), port: port, user: creds.user, pass: creds.pass };
+      state.vpn.probe = probe;
+      try {
+        const r = await httpRequest({ url: probe.url }, 12000);
+        if (!NCWarp.traceOk(r.body)) throw new Error(r.status === 200 ? 'трафик идёт не через WARP' : 'Cloudflare ответил ' + r.status);
+      } finally {
+        if (state.vpn.probe === probe) state.vpn.probe = null;
+      }
+    },
+    http: function (req) { return httpRequest(req); },
+    startBypass: async function () {
+      const creds = { user: randomToken(8), pass: randomToken(16) };
+      const r = await nativeCall('start', { core: 'sing-box', config: NCWarp.dpiConfig(creds, await dpiRulesDir()) }, 25000);
+      state.vpn.bypass = { port: r.port, user: creds.user, pass: creds.pass };
+    },
+    stopBypass: async function () {
+      state.vpn.bypass = null;
+      try { await nativeCall('stop', {}, 5000); } catch (e) { /* уже остановлено */ }
+    }
+  };
+}
+
 async function vpnDisconnect() {
   state.vpn.gen++;
-  state.vpn.port = 0;
+  Object.assign(state.vpn, { port: 0, note: '', detail: '', probe: null, bypass: null });
   try { await nativeCall('stop', {}, 5000); } catch (e) { /* уже остановлено */ }
   setVpnStatus('off');
 }
@@ -413,6 +510,14 @@ const KILL_SWITCH = [{ type: 'socks', host: '127.0.0.1', port: 9, proxyDNS: true
 function onProxyRequest(d) {
   if (!settings.vpn) return DIRECT;
   const host = hostOf(d.url);
+  // служебные запросы при подключении WARP: проверка — через проверяемое ядро,
+  // регистрация — через временный «обход блокировок»
+  const own = (d.originUrl || '').startsWith(OWN_ORIGIN) || (d.documentUrl || '').startsWith(OWN_ORIGIN);
+  const via = own && ((state.vpn.probe && d.url === state.vpn.probe.url && state.vpn.probe) ||
+    (state.vpn.bypass && host === WARP_API_HOST && state.vpn.bypass));
+  if (via) {
+    return [{ type: 'socks', host: '127.0.0.1', port: via.port, username: via.user, password: via.pass, proxyDNS: true, failoverTimeout: 5 }];
+  }
   if (routeFor(host) === 'direct') return DIRECT;
   if (state.vpn.status === 'connected' && state.vpn.port) {
     return [{ type: 'socks', host: '127.0.0.1', port: state.vpn.port, username: state.vpn.user,
@@ -542,6 +647,11 @@ async function getState() {
     subs: settings.subs,
     activeServerId: settings.activeServerId,
     activeServerName: srv ? srv.name : '',
+    vpnNote: state.vpn.note,
+    vpnDetail: state.vpn.detail,
+    builtins: Object.keys(NCWarp.BUILTIN).map(function (k) { return NCWarp.BUILTIN[k]; }),
+    warpRegistered: !!(settings.warp && (settings.warp.masque || settings.warp.wg)),
+    warpTerms: NCWarp.TERMS,
     pings: state.pings,
     filters: state.engineStats,
     securityRules: state.security.reduce(function (n, x) { return n + x.list.count; }, 0),
@@ -599,6 +709,7 @@ const handlers = {
     return sub ? refreshSub(sub) : 'Подписка не найдена';
   },
   pingAll: pingAll,
+  async resetWarp() { settings.warp = {}; await saveSettings(); return true; },
   async setRuDirect(m) { settings.ruDirect = !!m.on; await saveSettings(); return true; },
   async setRule(m) {
     const host = normalizeDomain(m.host);

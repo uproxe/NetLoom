@@ -49,9 +49,11 @@ function render() {
   const active = NetLoom.activeServer();
   if (st === "connected" && active) {
     text += " · " + active.name;
+    if (NetLoom.vpn.detail) text += " · " + NetLoom.vpn.detail;
     const p = NetLoom.pings[active.id];
     if (p >= 0) text += " · " + p + " мс";
   }
+  if (st === "connecting" && NetLoom.vpn.note) text = NetLoom.vpn.note;
   if (st === "error") text = NetLoom.vpn.error;
   $("status").textContent = text;
   $("status").parentElement.classList.toggle("error", st === "error");
@@ -59,8 +61,34 @@ function render() {
   // серверы, сгруппированные по подпискам
   const box = $("servers");
   box.textContent = "";
+
+  // без своего сервера: Cloudflare WARP и «Обход блокировок»
+  box.append(el("div", { class: "group" }, [el("span", { class: "label-caps", text: "Без своего сервера" })]));
+  for (const b of Object.values(NetLoom.builtins)) {
+    const radio = el("input", { type: "radio", name: "srv", "aria-label": b.name });
+    radio.checked = b.id === s.activeServerId;
+    radio.addEventListener("change", () => NetLoom.selectServer(b.id));
+    box.append(el("label", { class: "srv builtin" + (radio.checked ? " active" : ""), title: b.info }, [
+      radio,
+      el("span", { class: "name" }, [el("span", { text: b.name }), el("span", { class: "info", text: b.info })]),
+      el("span", { class: "tag", text: b.proto }),
+    ]));
+  }
+  if (s.activeServerId === "builtin:warp") {
+    const reg = s.warp && (s.warp.masque || s.warp.wg);
+    box.append(el("div", { class: "hint" }, [
+      document.createTextNode("Подключаясь, вы принимаете "),
+      el("a", { href: "#", text: "условия Cloudflare", onclick: e => { e.preventDefault(); openTab(NetLoom.warpTerms); } }),
+      document.createTextNode(". Сайты видят российский адрес: ChatGPT, Spotify и другие закрытые для России сервисы так не откроются."),
+      reg ? el("a", { href: "#", class: "reset", text: "Новая регистрация", onclick: e => { e.preventDefault(); NetLoom.resetWarp(); } }) : null,
+    ]));
+  }
+  if (s.activeServerId === "builtin:dpi") {
+    box.append(el("div", { class: "hint", text: "Соединения идут напрямую, но начало защищённого соединения с заблокированными сайтами режется на части, чтобы фильтр провайдера не узнал адрес. Не помогает, если сайт заблокирован по IP." }));
+  }
+
   if (!s.servers.length) {
-    box.append(el("div", { class: "empty", text: "Серверов пока нет. Добавьте ссылку или подписку." }));
+    box.append(el("div", { class: "empty", text: "Своих серверов пока нет. Добавьте ссылку или подписку." }));
   }
   const groups = [{ id: null, title: "Мои серверы" }].concat(s.subs.map(x => ({ id: x.id, title: x.name, sub: x })));
   for (const g of groups) {
@@ -94,6 +122,11 @@ function render() {
   const mode = host ? NetLoom.ruleFor(host) : "auto";
   for (const b of document.querySelectorAll(".seg button")) b.setAttribute("aria-checked", String(b.dataset.mode === mode));
   fitFrame();
+}
+
+function openTab(url) {
+  bw.gBrowser.selectedTab = bw.gBrowser.addTab(url, { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() });
+  bw.document.getElementById("netloom-vpn-panel")?.hidePopup();
 }
 
 function fitFrame() {

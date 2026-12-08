@@ -6,3 +6,4 @@ local.properties
 app/src/main/jniLibs/
 app/src/main/assets/netloom/lib/
 app/src/main/assets/netloom/filters/
+app/src/main/assets/rules/

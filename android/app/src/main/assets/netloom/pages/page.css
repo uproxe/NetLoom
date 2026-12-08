@@ -42,3 +42,5 @@ input[type=radio] { width: 20px; height: 20px; accent-color: var(--accent); flex
 .msg { padding: 0 14px 12px; font-size: 13px; color: var(--muted); }
 .msg.err { color: var(--bad); }
 .hidden { display: none !important; }
+
+a { color: var(--accent); }

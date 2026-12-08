@@ -10,16 +10,12 @@ import android.app.AlertDialog;
 import android.app.PictureInPictureParams;
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.content.ContentResolver;
-import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Environment;
-import android.provider.MediaStore;
 import android.text.TextUtils;
 import android.util.Patterns;
 import android.util.Rational;
@@ -36,10 +32,6 @@ import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -59,6 +51,9 @@ import org.mozilla.geckoview.WebResponse;
 public class MainActivity extends Activity implements Engine.Listener {
   private static final int REQUEST_FILE = 1;
   private static final int REQUEST_PERMISSIONS = 2;
+  private static final int REQUEST_NOTIFY = 3;
+  /** Нажатие на уведомление о загрузке */
+  static final String ACTION_DOWNLOADS = "io.github.uproxe.netloom.DOWNLOADS";
 
   /** Одна вкладка */
   private final class Tab {
@@ -137,6 +132,10 @@ public class MainActivity extends Activity implements Engine.Listener {
   @Override
   protected void onNewIntent(Intent intent) {
     super.onNewIntent(intent);
+    if (ACTION_DOWNLOADS.equals(intent.getAction())) {
+      showDownloads();
+      return;
+    }
     final String url = urlFromIntent(intent);
     if (url != null) {
       if (started) newTab(url, false);
@@ -154,6 +153,7 @@ public class MainActivity extends Activity implements Engine.Listener {
     started = true;
     newTab(pendingUrl != null ? pendingUrl : homeUrl(), false);
     pendingUrl = null;
+    if (ACTION_DOWNLOADS.equals(getIntent().getAction())) showDownloads();
   }
 
   @Override
@@ -222,6 +222,7 @@ public class MainActivity extends Activity implements Engine.Listener {
 
   @Override
   public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+    // уведомления о загрузках: без них ход загрузки всё равно виден в меню «Загрузки»
     if (requestCode != REQUEST_PERMISSIONS || permissionCallback == null) return;
     final GeckoSession.PermissionDelegate.Callback cb = permissionCallback;
     permissionCallback = null;
@@ -472,6 +473,7 @@ public class MainActivity extends Activity implements Engine.Listener {
     m.add(0, 1, 0, "Новая вкладка");
     m.add(0, 2, 0, "Приватная вкладка");
     m.add(0, 3, 0, "Закладки");
+    m.add(0, 12, 0, "Загрузки");
     if (page) m.add(0, 4, 0, isBookmarked(current.url) ? "Убрать из закладок" : "Добавить в закладки");
     if (current != null && current.canForward) m.add(0, 5, 0, "Вперёд");
     if (page) m.add(0, 6, 0, "Обновить");
@@ -486,6 +488,7 @@ public class MainActivity extends Activity implements Engine.Listener {
             case 1: newTab(homeUrl(), false); break;
             case 2: newTab(homeUrl(), true); break;
             case 3: showBookmarks(); break;
+            case 12: showDownloads(); break;
             case 4: toggleBookmark(); break;
             case 5: current.session.goForward(); break;
             case 6: current.session.reload(); break;
@@ -641,74 +644,101 @@ public class MainActivity extends Activity implements Engine.Listener {
 
   // ═════════ загрузки ═════════
 
-  private static String fileName(WebResponse r) {
-    String name = null;
-    final String cd = r.headers.get("Content-Disposition");
-    if (cd != null) {
-      final java.util.regex.Matcher m = java.util.regex.Pattern.compile("filename\\*?=(?:UTF-8'')?\"?([^\";]+)").matcher(cd);
-      if (m.find()) name = Uri.decode(m.group(1));
-    }
-    if (TextUtils.isEmpty(name)) name = Uri.parse(r.uri).getLastPathSegment();
-    if (TextUtils.isEmpty(name)) name = "download";
-    return name.replaceAll("[\\\\/:*?\"<>|]", "_");
-  }
-
   private void download(WebResponse response) {
-    if (response.body == null) return;
-    final String name = fileName(response);
-    String mime = response.headers.get("Content-Type");
-    if (mime != null) mime = mime.split(";")[0].trim();
-    if (TextUtils.isEmpty(mime)) mime = "application/octet-stream";
-    final String type = mime;
-    Toast.makeText(this, "Скачиваю " + name, Toast.LENGTH_SHORT).show();
-    new Thread(
-            () -> {
-              String where;
-              try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                  final ContentResolver cr = getContentResolver();
-                  final ContentValues v = new ContentValues();
-                  v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-                  v.put(MediaStore.MediaColumns.MIME_TYPE, type);
-                  v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                  v.put(MediaStore.MediaColumns.IS_PENDING, 1);
-                  final Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-                  if (uri == null) throw new Exception("нет доступа к папке «Загрузки»");
-                  try (InputStream in = response.body;
-                      OutputStream out = cr.openOutputStream(uri)) {
-                    copy(in, out);
-                  }
-                  v.clear();
-                  v.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                  cr.update(uri, v, null, null);
-                  where = "Загрузки";
-                } else {
-                  final File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                  if (dir == null) throw new Exception("нет доступа к памяти");
-                  dir.mkdirs();
-                  final File f = new File(dir, name);
-                  try (InputStream in = response.body;
-                      OutputStream out = new FileOutputStream(f)) {
-                    copy(in, out);
-                  }
-                  where = f.getAbsolutePath();
-                }
-                final String msg = "Скачано: " + name + " → " + where;
-                runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
-              } catch (Exception e) {
-                final String msg = "Не удалось скачать " + name + ": " + e.getMessage();
-                runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
-              }
-            },
-            "netloom-download")
-        .start();
+    final Downloads.Item it = Downloads.get(this).start(response);
+    Toast.makeText(this, "Скачиваю " + it.name + " — ход загрузки в меню «Загрузки»", Toast.LENGTH_LONG).show();
+    // Android 13+: уведомление с ходом загрузки — только с разрешения (спрашиваем один раз)
+    if (Build.VERSION.SDK_INT >= 33
+        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        && !engine.prefs.getBoolean("askedNotify", false)) {
+      engine.prefs.edit().putBoolean("askedNotify", true).apply();
+      requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFY);
+    }
   }
 
-  private static void copy(InputStream in, OutputStream out) throws Exception {
-    if (out == null) throw new Exception("нет доступа к файлу");
-    final byte[] buf = new byte[65536];
-    int n;
-    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+  /** Список загрузок: ход, готовые файлы открываются нажатием, долгое нажатие — убрать из списка */
+  private void showDownloads() {
+    final Downloads dl = Downloads.get(this);
+    final List<Downloads.Item> items = dl.list();
+    final ArrayAdapter<Downloads.Item> adapter =
+        new ArrayAdapter<Downloads.Item>(this, android.R.layout.simple_list_item_2, android.R.id.text1, items) {
+          @Override
+          public View getView(int position, View convertView, android.view.ViewGroup parent) {
+            final View v = super.getView(position, convertView, parent);
+            final Downloads.Item it = getItem(position);
+            ((TextView) v.findViewById(android.R.id.text1)).setText(it.name);
+            final TextView t2 = v.findViewById(android.R.id.text2);
+            t2.setText(Downloads.status(it));
+            t2.setAlpha(0.7f);
+            return v;
+          }
+        };
+    final AlertDialog.Builder b =
+        new AlertDialog.Builder(this)
+            .setTitle("Загрузки")
+            .setNegativeButton("Закрыть", null)
+            .setNeutralButton("Папка «Загрузки»", (d, w) -> {
+              try {
+                startActivity(new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS));
+              } catch (Exception e) {
+                Toast.makeText(this, "Откройте папку «Загрузки» в приложении «Файлы»", Toast.LENGTH_LONG).show();
+              }
+            });
+    if (items.isEmpty()) b.setMessage("Загрузок пока нет. Скачанные файлы появятся здесь и в папке «Загрузки».");
+    else b.setAdapter(adapter, null);
+    final AlertDialog dialog = b.create();
+    dialog.setOnShowListener(
+        d -> {
+          if (items.isEmpty()) return;
+          dialog.getListView().setOnItemClickListener((parent, view, position, id) -> openDownload(items.get(position)));
+          dialog.getListView().setOnItemLongClickListener(
+              (parent, view, position, id) -> {
+                final Downloads.Item it = items.get(position);
+                new AlertDialog.Builder(this)
+                    .setMessage("Убрать «" + it.name + "» из списка? Сам файл останется в папке «Загрузки».")
+                    .setPositiveButton("Убрать", (x, y) -> {
+                      dl.remove(it);
+                      items.remove(it);
+                      adapter.notifyDataSetChanged();
+                    })
+                    .setNegativeButton("Отмена", null)
+                    .show();
+                return true;
+              });
+        });
+    // ход загрузки обновляется, пока список открыт
+    dl.setListener(
+        () -> {
+          final List<Downloads.Item> now = dl.list();
+          if (now.size() != items.size()) {
+            items.clear();
+            items.addAll(now);
+          }
+          adapter.notifyDataSetChanged();
+        });
+    dialog.setOnDismissListener(d -> dl.setListener(null));
+    dialog.show();
+  }
+
+  private void openDownload(Downloads.Item it) {
+    if (it.state == Downloads.RUNNING) {
+      Toast.makeText(this, "Файл ещё скачивается", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    if (it.state == Downloads.FAILED) {
+      Toast.makeText(this, "Не скачалось: " + it.error, Toast.LENGTH_LONG).show();
+      return;
+    }
+    final Intent i = Downloads.get(this).openIntent(it);
+    if (i == null) {
+      Toast.makeText(this, "Файл лежит здесь: " + it.path, Toast.LENGTH_LONG).show();
+      return;
+    }
+    try {
+      startActivity(Intent.createChooser(i, it.name));
+    } catch (Exception e) {
+      Toast.makeText(this, "Нет приложения, чтобы открыть этот файл", Toast.LENGTH_LONG).show();
+    }
   }
 
   // ═════════ делегаты GeckoView ═════════
@@ -762,7 +792,8 @@ public class MainActivity extends Activity implements Engine.Listener {
 
     @Override
     public GeckoResult<String> onLoadError(GeckoSession session, String uri, WebRequestError error) {
-      return null; // страницу ошибки показывает движок
+      // своя страница: без неё движок останавливает загрузку, и остаётся прежняя страница
+      return GeckoResult.fromValue(ErrorPage.build(uri, error));
     }
   }
 
