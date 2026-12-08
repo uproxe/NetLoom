@@ -91,8 +91,9 @@ if w is None or not radios:
 elif radios[0].get("checked") == "true":
     print("ok")
 else:
-    gv = next((n for n in nodes if "GeckoView" in (n.get("class") or "")), None)
-    top = box(gv)[1] if gv is not None else 0
+    gv = next((n for n in nodes if (n.get("resource-id") or "").endswith(":id/gecko")), None)
+    tb = next((n for n in nodes if (n.get("resource-id") or "").endswith(":id/toolbar")), None)
+    top = box(gv)[1] if gv is not None else box(tb)[3] if tb is not None else 0
     b = box(w)
     y = (b[1] + b[3]) // 2
     print("tap", (b[0] + b[2]) // 2, y - top if y - top > top else y)
