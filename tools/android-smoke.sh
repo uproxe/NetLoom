@@ -76,38 +76,35 @@ adb shell ls -la /sdcard/Download/ 2>/dev/null | grep -i checksums && echo "фа
 # Cloudflare WARP: выбрать в настройках и включить VPN кнопкой на панели
 tap menu; sleep 2
 tap "Настройки и VPN"; sleep 8
-tap "Cloudflare WARP"; sleep 2
-# координаты элементов страницы от движка бывают сдвинуты на строку — проверяем, какой пункт выбран,
-# и при промахе нажимаем на строку выше
-adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 && adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
-python3 - <<'PY' | { read -r x y && [ -n "$x" ] && adb shell input tap "$x" "$y" && echo "повторное нажатие: $x $y"; } || true
-import re, sys, xml.etree.ElementTree as ET
+# выбрать WARP: координаты элементов страницы движок отдаёт со сдвигом на верх своего окна,
+# а страница настроек может ещё не отрисоваться — пробуем несколько раз
+for attempt in 1 2 3 4 5 6; do
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 && adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
+  act="$(python3 - <<'PY'
+import re, xml.etree.ElementTree as ET
 nodes = list(ET.parse("/tmp/ui.xml").iter("node"))
 def box(n): return list(map(int, re.findall(r"\d+", n.get("bounds"))))
-lab = {k: next((n for n in nodes if (n.get("text") or "").startswith(k)), None) for k in ("Cloudflare WARP", "Обход блокировок")}
+w = next((n for n in nodes if (n.get("text") or "").startswith("Cloudflare WARP") and "Бесплатно" in (n.get("text") or "")), None)
 radios = [n for n in nodes if n.get("checkable") == "true" and "Radio" in (n.get("class") or "")]
-for n in radios: print("радио", n.get("bounds"), n.get("checked"), file=sys.stderr)
-for k, n in lab.items(): print("пункт", k, n.get("bounds") if n is not None else None, file=sys.stderr)
-w, d = lab["Cloudflare WARP"], lab["Обход блокировок"]
-checked = [n for n in radios if n.get("checked") == "true"]
-if w is not None and d is not None and checked:
-    wy, dy = (box(w)[1] + box(w)[3]) // 2, (box(d)[1] + box(d)[3]) // 2
-    cy = (box(checked[0])[1] + box(checked[0])[3]) // 2
-    if abs(cy - dy) < abs(cy - wy):
-        # элементы страницы движок отдаёт со сдвигом на верх своего окна (под панелью адреса)
-        gv = next((n for n in nodes if "GeckoView" in (n.get("class") or "")), None)
-        top = box(gv)[1] if gv is not None else 0
-        print("окно движка", gv.get("bounds") if gv is not None else None, file=sys.stderr)
-        x = (box(w)[0] + box(w)[2]) // 2
-        print(x, wy - top if wy - top > top else wy - (dy - wy))
+if w is None or not radios:
+    print("wait")
+elif radios[0].get("checked") == "true":
+    print("ok")
+else:
+    gv = next((n for n in nodes if "GeckoView" in (n.get("class") or "")), None)
+    top = box(gv)[1] if gv is not None else 0
+    b = box(w)
+    y = (b[1] + b[3]) // 2
+    print("tap", (b[0] + b[2]) // 2, y - top if y - top > top else y)
 PY
-sleep 2
-adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 && adb pull /sdcard/ui.xml /tmp/ui.xml >/dev/null 2>&1
-python3 - <<'PY'
-import xml.etree.ElementTree as ET
-r = [n.get("checked") for n in ET.parse("/tmp/ui.xml").iter("node") if n.get("checkable") == "true" and "Radio" in (n.get("class") or "")]
-print("выбран WARP" if r[:1] == ["true"] else "::warning::WARP не выбран: " + str(r))
-PY
+)"
+  echo "попытка $attempt: $act"
+  case "$act" in
+    ok) echo "выбран WARP"; break ;;
+    tap*) set -- $act; adb shell input tap "$2" "$3"; sleep 2 ;;
+    *) sleep 3 ;;
+  esac
+done
 shot 13-warp-selected
 adb shell input keyevent KEYCODE_BACK; sleep 2
 tap vpn; sleep 45
